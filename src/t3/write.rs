@@ -10,8 +10,8 @@ use crate::claude::path_guard::canonicalize_clean;
 use crate::id::{
     attempt_id, event_id, item_node_id, message_id, plan_id,
     project_id as deterministic_project_id, provider_session_id, provider_thread_id,
-    provider_turn_id, root_node_id, run_id, run_item_ordinal, subagent_id, subagent_thread_id,
-    turn_item_id,
+    provider_turn_id, root_node_id, run_id, run_item_ordinal, subagent_id,
+    subagent_provider_thread_id, subagent_thread_id, turn_item_id,
 };
 use crate::model::{
     AttachmentKind, CanonicalAttachment, CanonicalItem, CanonicalSession, ModelSelection,
@@ -563,6 +563,7 @@ fn materialize_session_attachments(
         for item in &turn.items {
             match item {
                 CanonicalItem::AssistantMessage { attachments, .. }
+                | CanonicalItem::SteeringUserMessage { attachments, .. }
                 | CanonicalItem::CommandExecution { attachments, .. }
                 | CanonicalItem::WebSearch { attachments, .. }
                 | CanonicalItem::DynamicTool { attachments, .. } => {
@@ -753,7 +754,11 @@ fn prepare_thread_tree(
     let created = ts_str(session.created_at);
     let updated = ts_str(session.updated_at);
     let ps_id = provider_session_id(session.source, tid);
-    let pt_id = provider_thread_id(session.source, &session.native_session_id);
+    let pt_id = if session.source == crate::model::SourceKind::Codex && parent_lineage.is_some() {
+        subagent_provider_thread_id(session.source, tid)
+    } else {
+        provider_thread_id(session.source, &session.native_session_id)
+    };
 
     let is_new_thread = !tx.cache_for(tid.as_str())?.thread_exists;
 
@@ -819,19 +824,24 @@ fn prepare_thread_tree(
         .unwrap_or(&session.project_root)
         .to_string_lossy()
         .to_string();
-    let ps_payload = json!({
-        "id": ps_id.as_str(),
-        "driver": driver,
-        "providerInstanceId": driver,
-        "status": "stopped",
-        "cwd": cwd_str,
-        "model": session.model_selection.model,
-        "capabilities": claude_agent_capabilities_json(),
-        "lastError": null,
-        "extensionStatuses": [],
-        "createdAt": created,
-        "updatedAt": updated,
-    });
+    let mut ps_obj = serde_json::Map::new();
+    ps_obj.insert("id".into(), json!(ps_id.as_str()));
+    ps_obj.insert("driver".into(), json!(driver));
+    ps_obj.insert("providerInstanceId".into(), json!(driver));
+    ps_obj.insert("status".into(), json!("stopped"));
+    ps_obj.insert("cwd".into(), json!(cwd_str));
+    ps_obj.insert("model".into(), json!(session.model_selection.model));
+    ps_obj.insert(
+        "capabilities".into(),
+        driver_capabilities_json(session.source),
+    );
+    ps_obj.insert("lastError".into(), Value::Null);
+    if session.source == crate::model::SourceKind::ClaudeCode {
+        ps_obj.insert("extensionStatuses".into(), json!([]));
+    }
+    ps_obj.insert("createdAt".into(), json!(created));
+    ps_obj.insert("updatedAt".into(), json!(updated));
+    let ps_payload = Value::Object(ps_obj);
     let ps_json = serde_json::to_string(&ps_payload)?;
     tx.push_provider_session(
         ps_id.as_str(),
@@ -1141,6 +1151,93 @@ fn prepare_thread_tree(
             let ord = run_item_ordinal(turn.ordinal, seq_within_run);
 
             match item {
+                CanonicalItem::SteeringUserMessage {
+                    native_key,
+                    text,
+                    attachments,
+                    started_at,
+                    completed_at,
+                } => {
+                    let s = ts_str(*started_at);
+                    let e = ts_str(*completed_at);
+                    let steer_msg_id = message_id(tid, "user", &format!("steer:{native_key}"));
+                    let (rendered_text, attachments_val, context_val) =
+                        build_message_attachments(text, attachments, attachment_refs);
+
+                    let mut msg_obj = serde_json::Map::new();
+                    msg_obj.insert("createdBy".into(), json!("user"));
+                    msg_obj.insert("creationSource".into(), json!("provider"));
+                    msg_obj.insert("id".into(), json!(steer_msg_id.as_str()));
+                    msg_obj.insert("threadId".into(), json!(tid.as_str()));
+                    msg_obj.insert("runId".into(), json!(r_id.as_str()));
+                    msg_obj.insert("nodeId".into(), json!(root_nid.as_str()));
+                    msg_obj.insert("role".into(), json!("user"));
+                    msg_obj.insert("text".into(), json!(rendered_text));
+                    if let Some(ctx) = &context_val {
+                        msg_obj.insert("context".into(), ctx.clone());
+                    }
+                    msg_obj.insert("attachments".into(), attachments_val.clone());
+                    msg_obj.insert("streaming".into(), json!(false));
+                    msg_obj.insert("createdAt".into(), json!(s));
+                    msg_obj.insert("updatedAt".into(), json!(e));
+
+                    desired_messages.insert(steer_msg_id.as_str().to_string());
+                    metrics.messages_written += upsert_message(
+                        tx,
+                        steer_msg_id.as_str(),
+                        tid.as_str(),
+                        r_id.as_str(),
+                        root_nid.as_str(),
+                        "user",
+                        &s,
+                        &e,
+                        &Value::Object(msg_obj),
+                        &rendered_text,
+                    )?;
+
+                    let iid = turn_item_id(tid, &format!("steer-user:{native_key}"));
+                    let mut item_obj = serde_json::Map::new();
+                    item_obj.insert("id".into(), json!(iid.as_str()));
+                    item_obj.insert("threadId".into(), json!(tid.as_str()));
+                    item_obj.insert("runId".into(), json!(r_id.as_str()));
+                    item_obj.insert("nodeId".into(), json!(root_nid.as_str()));
+                    item_obj.insert("providerThreadId".into(), json!(pt_id.as_str()));
+                    item_obj.insert("providerTurnId".into(), json!(pturn_id.as_str()));
+                    item_obj.insert("nativeItemRef".into(), Value::Null);
+                    item_obj.insert("parentItemId".into(), Value::Null);
+                    item_obj.insert("ordinal".into(), json!(ord));
+                    item_obj.insert("status".into(), json!("completed"));
+                    item_obj.insert("title".into(), Value::Null);
+                    item_obj.insert("startedAt".into(), json!(s));
+                    item_obj.insert("completedAt".into(), json!(e));
+                    item_obj.insert("updatedAt".into(), json!(e));
+                    item_obj.insert("createdBy".into(), json!("user"));
+                    item_obj.insert("creationSource".into(), json!("provider"));
+                    item_obj.insert("type".into(), json!("user_message"));
+                    item_obj.insert("messageId".into(), json!(steer_msg_id.as_str()));
+                    item_obj.insert("inputIntent".into(), json!("steer"));
+                    item_obj.insert("text".into(), json!(rendered_text));
+                    if let Some(ctx) = context_val {
+                        item_obj.insert("context".into(), ctx);
+                    }
+                    item_obj.insert("attachments".into(), attachments_val);
+
+                    desired_items.insert(iid.as_str().to_string());
+                    metrics.turn_items_written += upsert_turn_item(
+                        tx,
+                        iid.as_str(),
+                        tid.as_str(),
+                        r_id.as_str(),
+                        root_nid.as_str(),
+                        pt_id.as_str(),
+                        Some(pturn_id.as_str()),
+                        ord,
+                        "user_message",
+                        "completed",
+                        &e,
+                        &Value::Object(item_obj),
+                    )?;
+                }
                 CanonicalItem::Reasoning {
                     native_key,
                     text,
@@ -2349,17 +2446,29 @@ fn build_provider_turn_payload(
     obj.insert("providerThreadId".into(), json!(pt_id.as_str()));
     obj.insert("nodeId".into(), json!(root_nid.as_str()));
     obj.insert("runAttemptId".into(), json!(a_id.as_str()));
-    obj.insert(
-        "nativeTurnRef".into(),
+    let native_turn_ref = if driver == "codex" {
+        let is_synthetic = turn.native_turn_key.starts_with("codex-turn-")
+            || turn.native_turn_key.starts_with("external-import-turn-")
+            || turn.native_turn_key.starts_with("synthetic-turn-");
+        json!({
+            "driver": driver,
+            "nativeId": turn.native_turn_key,
+            "strength": if is_synthetic { "weak" } else { "strong" },
+        })
+    } else {
         match &turn.native_last_assistant_uuid {
             Some(u) => json!({"driver": driver, "nativeId": u, "strength": "weak"}),
             None => json!({"driver": driver, "nativeId": turn.native_turn_key, "strength": "weak"}),
-        },
-    );
+        }
+    };
+    obj.insert("nativeTurnRef".into(), native_turn_ref);
     obj.insert("ordinal".into(), json!(turn.ordinal));
     obj.insert("status".into(), json!("completed"));
     obj.insert("startedAt".into(), json!(t_start));
     obj.insert("completedAt".into(), json!(t_end));
+    if driver == "codex" {
+        obj.insert("model".into(), json!(turn.model_selection.model));
+    }
 
     // `tokenUsage` is the single-call context window snapshot (from `last_context_usage`),
     // while `turnTokenUsage` is the deduplicated cumulative turn billing total (`token_usage`).
@@ -2679,6 +2788,112 @@ fn model_selection_json(sel: &ModelSelection) -> Value {
 
 fn ts_str(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn driver_capabilities_json(source: crate::model::SourceKind) -> Value {
+    match source {
+        crate::model::SourceKind::Codex => codex_capabilities_json(),
+        _ => claude_agent_capabilities_json(),
+    }
+}
+
+fn codex_capabilities_json() -> Value {
+    json!({
+        "sessions": {
+            "supportsMultipleProviderThreadsPerSession": true,
+            "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true,
+            "supportsRuntimeModeSwitchInSession": true,
+            "pendingRequestsSurviveRestart": false
+        },
+        "threads": {
+            "canCreateEmptyThread": true,
+            "canReadThreadSnapshot": true,
+            "canRollbackThread": true,
+            "canForkThread": true,
+            "canForkFromTurn": true,
+            "canForkWhileSourceRunning": true,
+            "canForkFromSubagentThread": true,
+            "exposesNativeThreadId": true
+        },
+        "turns": {
+            "exposesNativeTurnId": true,
+            "emitsTurnStarted": true,
+            "emitsTurnCompleted": true,
+            "supportsInterrupt": true,
+            "supportsNativeResume": true,
+            "supportsActiveSteering": true,
+            "activeSteeringDuringCompaction": true,
+            "supportsSteeringByInterruptRestart": true,
+            "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"
+        },
+        "streaming": {
+            "streamsAssistantText": true,
+            "streamsReasoning": true,
+            "streamsToolOutput": true,
+            "streamsPlanText": true,
+            "emitsMessageCompleted": true
+        },
+        "tools": {
+            "exposesToolItemIds": true,
+            "emitsToolStarted": true,
+            "emitsToolCompleted": true,
+            "emitsToolOutput": true,
+            "supportsMcpTools": true,
+            "supportsDynamicToolCallbacks": true
+        },
+        "approvals": {
+            "supportsCommandApproval": true,
+            "supportsFileReadApproval": true,
+            "supportsFileChangeApproval": true,
+            "supportsApplyPatchApproval": true,
+            "approvalsHaveNativeRequestIds": true,
+            "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": true
+        },
+        "planning": {
+            "emitsPlanUpdated": true,
+            "emitsTodoList": true,
+            "emitsProposedPlan": true,
+            "supportsStructuredQuestions": true,
+            "planDeltasHaveItemIds": true
+        },
+        "subagents": {
+            "supportsSubagents": true,
+            "exposesSubagentThreadIds": true,
+            "emitsSubagentLifecycle": true,
+            "canWaitForSubagents": true,
+            "canCloseSubagents": true,
+            "canForkSubagentThread": true
+        },
+        "context": {
+            "acceptsSystemContext": true,
+            "acceptsDeveloperContext": true,
+            "acceptsSyntheticUserContext": true,
+            "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true,
+            "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true,
+            "maxRecommendedHandoffChars": null
+        },
+        "checkpointing": {
+            "appCanCheckpointFilesystem": true,
+            "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": true,
+            "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": true
+        },
+        "identity": {
+            "nativeThreadIds": "strong",
+            "nativeTurnIds": "strong",
+            "nativeItemIds": "strong",
+            "nativeRequestIds": "strong"
+        },
+        "runtimePolicy": {
+            "enforcement": "native"
+        }
+    })
 }
 
 fn claude_agent_capabilities_json() -> Value {

@@ -140,7 +140,7 @@ impl SourceKind {
     }
 
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::ClaudeCode)
+        matches!(self, Self::ClaudeCode | Self::Codex)
     }
 }
 
@@ -208,6 +208,8 @@ pub struct DiscoveredSession {
     pub cwd: Option<PathBuf>,
     pub title: Option<String>,
     pub entrypoint: EntrypointKind,
+    #[serde(default)]
+    pub is_external_mirror: bool,
     pub file_bytes: u64,
     pub modified_at: Option<DateTime<Utc>>,
     pub subagent_count: usize,
@@ -301,6 +303,8 @@ pub struct CanonicalSession {
     pub title: String,
     pub has_explicit_title: bool,
     pub entrypoint: EntrypointKind,
+    #[serde(default)]
+    pub is_external_mirror: bool,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub model_selection: ModelSelection,
@@ -404,6 +408,14 @@ pub enum CanonicalItem {
     AssistantMessage {
         native_key: String,
         text: String,
+        attachments: Vec<CanonicalAttachment>,
+        started_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    },
+    SteeringUserMessage {
+        native_key: String,
+        text: String,
+        #[serde(default)]
         attachments: Vec<CanonicalAttachment>,
         started_at: DateTime<Utc>,
         completed_at: DateTime<Utc>,
@@ -529,6 +541,8 @@ pub struct CanonicalSidecarArtifact {
     pub copy_into_bundle: bool,
     pub size_bytes: u64,
     pub sha256: Option<ContentSha256>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_content: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

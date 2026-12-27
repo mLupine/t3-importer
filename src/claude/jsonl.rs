@@ -884,6 +884,7 @@ pub fn parse_claude_session(
         title,
         has_explicit_title,
         entrypoint,
+        is_external_mirror: false,
         runtime_mode,
         interaction_mode,
         model_selection: default_selection,
@@ -1867,7 +1868,7 @@ fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn resolve_project_and_worktree(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+pub(crate) fn resolve_project_and_worktree(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     let canonical = canonicalize_clean(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let dot_git = canonical.join(".git");
     if dot_git.is_file()

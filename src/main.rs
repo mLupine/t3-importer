@@ -1,14 +1,19 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Parser;
 use serde::Serialize;
 
+use t3_importer::claude::ClaudeSourceConfig;
 use t3_importer::claude::jsonl::NoImportableTurnsError;
-use t3_importer::claude::{ClaudeSourceConfig, discover_sessions, load_session_from_path};
-use t3_importer::cli::{Cli, Commands, ScanArgs, SelectionArgs};
-use t3_importer::model::{DiscoveredSession, SourceKind, ThreadState};
+use t3_importer::claude::path_guard::{canonicalize_clean, is_regular_non_symlink_file};
+use t3_importer::cli::{Cli, Commands, ScanArgs, SelectionArgs, SourceArg};
+use t3_importer::codex::{CodexSourceConfig, looks_like_codex_rollout, probe_rollout_session_key};
+use t3_importer::model::{
+    CanonicalSession, DiscoveredSession, NativeSessionId, SourceKind, ThreadState,
+};
 use t3_importer::plan::{PlanOptions, SessionPlan, plan_session};
 use t3_importer::t3::read::ExistingT3State;
 use t3_importer::t3::verify::verify_imported_state;
@@ -17,6 +22,20 @@ use t3_importer::t3::{
     ApplyMode, ApplySessionGuard, T3Paths, backup_database, check_schema_compatible,
     check_schema_with_policy, detect_apply_mode, open_readonly, open_readwrite_for_mode,
 };
+
+#[cfg(unix)]
+fn reset_sigpipe_default() {
+    // Allow piping `t3-importer scan --source all | head` without a Rust BrokenPipe panic.
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: Setting `SIGPIPE` to `SIG_DFL` at process start before spawning threads is standard POSIX.
+    unsafe {
+        let _ = signal(SIGPIPE, SIG_DFL);
+    }
+}
 
 /// Strips terminal control characters (ANSI CSI/OSC escapes, BEL, CR, etc.) when printing
 /// untrusted session titles, IDs, or workspace paths to human terminal stdout/stderr.
@@ -27,6 +46,8 @@ fn sanitize_terminal(raw: &str) -> String {
 }
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    reset_sigpipe_default();
     let cli = Cli::parse();
     let t3_paths = match cli.t3_home {
         Some(dir) => T3Paths::from_base_dir(dir),
@@ -36,17 +57,22 @@ fn main() -> Result<()> {
         Some(dir) => ClaudeSourceConfig::from_claude_home(dir),
         None => ClaudeSourceConfig::default_paths()?,
     };
+    let codex_cfg = match cli.codex_home {
+        Some(dir) => CodexSourceConfig::from_codex_home(dir),
+        None => CodexSourceConfig::default_paths()?,
+    };
 
     match cli.command {
-        Commands::Scan(args) => cmd_scan(&t3_paths, &claude_cfg, &args, cli.json),
-        Commands::Plan(args) => cmd_plan(&t3_paths, &claude_cfg, &args, cli.json),
-        Commands::Apply(args) => cmd_apply(&t3_paths, &claude_cfg, &args, cli.json),
+        Commands::Scan(args) => cmd_scan(&t3_paths, &claude_cfg, &codex_cfg, &args, cli.json),
+        Commands::Plan(args) => cmd_plan(&t3_paths, &claude_cfg, &codex_cfg, &args, cli.json),
+        Commands::Apply(args) => cmd_apply(&t3_paths, &claude_cfg, &codex_cfg, &args, cli.json),
         Commands::Verify => cmd_verify(&t3_paths, cli.json),
     }
 }
 
 #[derive(Debug, Serialize)]
 struct ScanRow {
+    source: SourceKind,
     session_id: String,
     status: String,
     entrypoint: String,
@@ -60,7 +86,8 @@ struct ScanRow {
 
 #[derive(Debug, Serialize)]
 struct ScanOutput {
-    source: SourceKind,
+    source: String,
+    sources: Vec<SourceKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     schema_warnings: Vec<String>,
     total_discovered: usize,
@@ -70,39 +97,95 @@ struct ScanOutput {
     already_in_t3: usize,
     deleted_in_t3: usize,
     unmatched_t3_entrypoint: usize,
+    external_mirror: usize,
     rows: Vec<ScanRow>,
 }
 
-fn ensure_source_implemented(source: SourceKind) -> Result<()> {
-    if !source.is_implemented() {
-        bail!(
-            "source `{}` is modeled in the domain IR but not yet implemented (v1 supports `--source claude`; Codex, OpenCode, Antigravity, and Grok Build are planned next)",
-            source
-        );
+fn ensure_sources_implemented(source_arg: SourceArg) -> Result<Vec<SourceKind>> {
+    let sources = source_arg.resolved_sources();
+    for source in &sources {
+        if !source.is_implemented() {
+            bail!(
+                "source `{}` is modeled in the domain IR but not yet implemented (supported: `--source claude`, `--source codex`, `--source all`; OpenCode, Antigravity, and Grok Build are planned next)",
+                source
+            );
+        }
     }
-    Ok(())
+    Ok(sources)
+}
+
+fn source_json_label(arg: SourceArg) -> &'static str {
+    // Preserve backward-compatible `SourceKind` serde kebab-case string (`"claude-code"`)
+    // for single-source `scan --json` output while supporting `"all"`.
+    match arg {
+        SourceArg::Claude => "claude-code",
+        SourceArg::Codex => "codex",
+        SourceArg::All => "all",
+        SourceArg::Opencode => "open-code",
+        SourceArg::Antigravity => "antigravity",
+        SourceArg::GrokBuild => "grok-build",
+    }
+}
+
+fn source_arg_label(arg: SourceArg) -> &'static str {
+    match arg {
+        SourceArg::Claude => "claude",
+        SourceArg::Codex => "codex",
+        SourceArg::All => "all",
+        SourceArg::Opencode => "opencode",
+        SourceArg::Antigravity => "antigravity",
+        SourceArg::GrokBuild => "grok-build",
+    }
+}
+
+fn discover_for_sources(
+    sources: &[SourceKind],
+    claude_cfg: &ClaudeSourceConfig,
+    codex_cfg: &CodexSourceConfig,
+) -> Result<Vec<DiscoveredSession>> {
+    let mut all = Vec::new();
+    for src in sources {
+        match src {
+            SourceKind::ClaudeCode => {
+                all.extend(t3_importer::claude::discover_sessions(claude_cfg)?);
+            }
+            SourceKind::Codex => {
+                all.extend(t3_importer::codex::discover_sessions(codex_cfg)?);
+            }
+            other => ensure_sources_implemented(match other {
+                SourceKind::OpenCode => SourceArg::Opencode,
+                SourceKind::Antigravity => SourceArg::Antigravity,
+                SourceKind::GrokBuild => SourceArg::GrokBuild,
+                SourceKind::ClaudeCode => SourceArg::Claude,
+                SourceKind::Codex => SourceArg::Codex,
+            })
+            .map(|_| ())?,
+        }
+    }
+    Ok(all)
 }
 
 fn cmd_scan(
     t3_paths: &T3Paths,
     claude_cfg: &ClaudeSourceConfig,
+    codex_cfg: &CodexSourceConfig,
     args: &ScanArgs,
     as_json: bool,
 ) -> Result<()> {
-    let source = args.source.to_source_kind();
-    ensure_source_implemented(source)?;
+    let sources = ensure_sources_implemented(args.source)?;
 
     let conn = open_readonly(t3_paths)?;
     let schema = check_schema_compatible(&conn, false)?;
     let existing = ExistingT3State::load_summary(&conn)?;
 
-    let mut discovered = discover_sessions(claude_cfg)?;
+    let mut discovered = discover_for_sources(&sources, claude_cfg, codex_cfg)?;
     if let Some(proj_filter) = &args.project {
         discovered.retain(|s| s.cwd.as_ref().is_some_and(|c| c.starts_with(proj_filter)));
     }
 
     let mut out = ScanOutput {
-        source,
+        source: source_json_label(args.source).to_string(),
+        sources: sources.clone(),
         schema_warnings: schema.warnings.clone(),
         total_discovered: discovered.len(),
         importable: 0,
@@ -111,6 +194,7 @@ fn cmd_scan(
         already_in_t3: 0,
         deleted_in_t3: 0,
         unmatched_t3_entrypoint: 0,
+        external_mirror: 0,
         rows: Vec::new(),
     };
 
@@ -142,7 +226,10 @@ fn cmd_scan(
                 ("updatable".to_string(), Some(thread_id.into_inner()), true)
             }
             ThreadState::Absent => {
-                if s.entrypoint.is_t3_originated() {
+                if s.is_external_mirror {
+                    out.external_mirror += 1;
+                    ("external_mirror".to_string(), None, false)
+                } else if s.entrypoint.is_t3_originated() {
                     out.unmatched_t3_entrypoint += 1;
                     ("unmatched_t3_entrypoint".to_string(), None, false)
                 } else {
@@ -154,9 +241,10 @@ fn cmd_scan(
 
         if args.show_all || show_default {
             out.rows.push(ScanRow {
+                source: s.source,
                 session_id: s.native_session_id.into_inner(),
                 status,
-                entrypoint: format!("{:?}", s.entrypoint).to_lowercase(),
+                entrypoint: format_entrypoint(&s.entrypoint),
                 cwd: s
                     .cwd
                     .map(|p| p.display().to_string())
@@ -176,25 +264,33 @@ fn cmd_scan(
         for w in &schema.warnings {
             eprintln!("WARN: {w}");
         }
+        let mirror_suffix = if out.external_mirror > 0 {
+            format!(", {} external mirrors", out.external_mirror)
+        } else {
+            String::new()
+        };
         println!(
-            "Scanned {} Claude Code sessions: {} importable, {} updatable, {} continued, {} already in T3, {} deleted, {} unmatched t3-code entrypoint",
+            "Scanned {} [{}] sessions: {} importable, {} updatable, {} continued, {} already in T3, {} deleted, {} unmatched t3-originated{}",
             out.total_discovered,
+            out.source,
             out.importable,
             out.updatable,
             out.continued,
             out.already_in_t3,
             out.deleted_in_t3,
             out.unmatched_t3_entrypoint,
+            mirror_suffix,
         );
         if !out.rows.is_empty() {
             println!();
             println!(
-                "{:<38} {:<24} {:<10} {:<8} TITLE / CWD",
-                "SESSION ID", "STATUS", "ENTRY", "SUBAGTS"
+                "{:<7} {:<38} {:<24} {:<14} {:<7} TITLE / CWD",
+                "SOURCE", "SESSION ID", "STATUS", "ENTRY", "SUBAGTS"
             );
             for r in &out.rows {
                 println!(
-                    "{:<38} {:<24} {:<10} {:<8} {} ({})",
+                    "{:<7} {:<38} {:<24} {:<14} {:<7} {} ({})",
+                    r.source.slug(),
                     sanitize_terminal(&r.session_id),
                     r.status,
                     sanitize_terminal(&r.entrypoint),
@@ -209,45 +305,165 @@ fn cmd_scan(
     Ok(())
 }
 
-/// Resolves candidate transcript paths and pre-filters already-skipped sessions by fast ID/header
-/// classification BEFORE opening multi-gigabyte JSONL files!
-fn select_candidate_paths(
+fn format_entrypoint(ep: &t3_importer::model::EntrypointKind) -> String {
+    match ep {
+        t3_importer::model::EntrypointKind::Cli => "cli".to_string(),
+        t3_importer::model::EntrypointKind::SdkCli => "sdk-cli".to_string(),
+        t3_importer::model::EntrypointKind::T3Code => "t3-code".to_string(),
+        t3_importer::model::EntrypointKind::Other(s) => s.clone(),
+        t3_importer::model::EntrypointKind::Unknown => "unknown".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SessionCandidate {
+    ClaudeFile(PathBuf),
+    CodexSession {
+        session_id: NativeSessionId,
+        rollout_hint: Option<PathBuf>,
+    },
+    CodexFiles(Vec<PathBuf>),
+}
+
+fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> {
+    match cand {
+        SessionCandidate::CodexSession { session_id, .. } => {
+            Some((SourceKind::Codex, session_id.as_str().to_string()))
+        }
+        SessionCandidate::CodexFiles(paths) => paths
+            .first()
+            .and_then(|p| probe_rollout_session_key(p))
+            .map(|sid| (SourceKind::Codex, sid)),
+        SessionCandidate::ClaudeFile(p) => {
+            if is_regular_non_symlink_file(p) {
+                canonicalize_clean(p)
+                    .ok()
+                    .map(|cp| (SourceKind::ClaudeCode, cp.to_string_lossy().to_string()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl SessionCandidate {
+    fn display_label(&self) -> String {
+        match self {
+            Self::ClaudeFile(p) => p.display().to_string(),
+            Self::CodexFiles(paths) => paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            Self::CodexSession {
+                session_id,
+                rollout_hint: Some(p),
+            } => format!("codex:{session_id} ({})", p.display()),
+            Self::CodexSession {
+                session_id,
+                rollout_hint: None,
+            } => format!("codex:{session_id}"),
+        }
+    }
+}
+
+fn load_candidate_session(
     claude_cfg: &ClaudeSourceConfig,
+    codex_cfg: &CodexSourceConfig,
+    candidate: &SessionCandidate,
+) -> Result<CanonicalSession> {
+    match candidate {
+        SessionCandidate::ClaudeFile(p) => {
+            t3_importer::claude::load_session_from_path(claude_cfg, p)
+        }
+        SessionCandidate::CodexFiles(paths) => {
+            t3_importer::codex::load_session_from_paths(codex_cfg, paths)
+        }
+        SessionCandidate::CodexSession {
+            session_id,
+            rollout_hint,
+        } => t3_importer::codex::load_session_by_id(codex_cfg, session_id, rollout_hint.as_deref()),
+    }
+}
+
+fn discovered_to_candidate(d: DiscoveredSession) -> SessionCandidate {
+    match d.source {
+        SourceKind::ClaudeCode => SessionCandidate::ClaudeFile(d.transcript_path),
+        SourceKind::Codex => {
+            let rollout_hint =
+                is_regular_non_symlink_file(&d.transcript_path).then_some(d.transcript_path);
+            SessionCandidate::CodexSession {
+                session_id: d.native_session_id,
+                rollout_hint,
+            }
+        }
+        _ => SessionCandidate::ClaudeFile(d.transcript_path),
+    }
+}
+
+/// Resolves candidate sessions across selected sources and pre-filters already-skipped sessions
+/// by fast ID/metadata classification BEFORE opening multi-gigabyte JSONL or SQLite histories!
+fn select_candidates(
+    claude_cfg: &ClaudeSourceConfig,
+    codex_cfg: &CodexSourceConfig,
     existing: &ExistingT3State,
     sel: &SelectionArgs,
-) -> Result<(Vec<PathBuf>, bool, usize)> {
-    let source = sel.source.to_source_kind();
-    ensure_source_implemented(source)?;
+) -> Result<(Vec<SessionCandidate>, bool, usize)> {
+    let sources = ensure_sources_implemented(sel.source)?;
 
     let explicit = !sel.sessions.is_empty() || !sel.files.is_empty();
     if !sel.all && !explicit && sel.project.is_none() {
         bail!("specify `--all`, `--project <path>`, `--session <id>`, or `--file <path>`");
     }
 
-    let mut paths_to_load: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<SessionCandidate> = Vec::new();
     let mut prefiltered_skips = 0usize;
 
     for f in &sel.files {
         if !f.is_file() {
             bail!("transcript file not found: {}", f.display());
         }
-        paths_to_load.push(f.clone());
+        let use_codex = sel.source == SourceArg::Codex
+            || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
+                && looks_like_codex_rollout(f));
+        if use_codex {
+            if let Some(sid) = probe_rollout_session_key(f)
+                && let Some(SessionCandidate::CodexFiles(existing_group)) =
+                    candidates.iter_mut().find(|c| {
+                        matches!(c, SessionCandidate::CodexFiles(_))
+                            && candidate_dedup_key(c).as_ref().map(|(_, s)| s.as_str())
+                                == Some(sid.as_str())
+                    })
+            {
+                if !existing_group.contains(f) {
+                    existing_group.push(f.clone());
+                }
+            } else {
+                candidates.push(SessionCandidate::CodexFiles(vec![f.clone()]));
+            }
+        } else {
+            candidates.push(SessionCandidate::ClaudeFile(f.clone()));
+        }
     }
 
     if sel.all || !sel.sessions.is_empty() || sel.project.is_some() {
-        let discovered: Vec<DiscoveredSession> = discover_sessions(claude_cfg)?;
+        let discovered = discover_for_sources(&sources, claude_cfg, codex_cfg)?;
         if !sel.sessions.is_empty() {
             for wanted in &sel.sessions {
-                let found = discovered
+                let matches: Vec<DiscoveredSession> = discovered
                     .iter()
-                    .find(|d| d.native_session_id.as_str() == wanted.as_str())
-                    .with_context(|| {
-                        format!(
-                            "session `{wanted}` not found under {}",
-                            claude_cfg.projects_dir().display()
-                        )
-                    })?;
-                paths_to_load.push(found.transcript_path.clone());
+                    .filter(|d| d.native_session_id.as_str() == wanted.as_str())
+                    .cloned()
+                    .collect();
+                if matches.is_empty() {
+                    bail!(
+                        "session `{wanted}` not found in selected source(s) `{}`",
+                        source_arg_label(sel.source)
+                    );
+                }
+                for d in matches {
+                    candidates.push(discovered_to_candidate(d));
+                }
             }
         } else {
             for d in discovered {
@@ -256,12 +472,12 @@ fn select_candidate_paths(
                 {
                     continue;
                 }
-                // Fast pre-filter for `--all` / `--project` so we never parse 50+ GB of already-tracked T3 sessions!
                 let state = existing.classify_thread(d.source, &d.native_session_id);
                 let skip_fast = match state {
                     ThreadState::T3Owned { .. } | ThreadState::Deleted { .. } => true,
                     ThreadState::Absent => {
-                        d.entrypoint.is_t3_originated() && !sel.include_t3_originated
+                        (d.is_external_mirror && !sel.include_external_mirrors)
+                            || (d.entrypoint.is_t3_originated() && !sel.include_t3_originated)
                     }
                     ThreadState::Imported { .. } | ThreadState::Continued { .. } => false,
                 };
@@ -269,39 +485,47 @@ fn select_candidate_paths(
                     prefiltered_skips += 1;
                     continue;
                 }
-                paths_to_load.push(d.transcript_path);
+                candidates.push(discovered_to_candidate(d));
             }
         }
     }
 
-    paths_to_load.sort();
-    paths_to_load.dedup();
-    Ok((paths_to_load, explicit, prefiltered_skips))
+    candidates.sort();
+    candidates.dedup();
+    let mut seen_session_keys: HashSet<(SourceKind, String)> = HashSet::new();
+    candidates.retain(|cand| match candidate_dedup_key(cand) {
+        Some(k) => seen_session_keys.insert(k),
+        None => true,
+    });
+    Ok((candidates, explicit, prefiltered_skips))
 }
 
 fn cmd_plan(
     t3_paths: &T3Paths,
     claude_cfg: &ClaudeSourceConfig,
+    codex_cfg: &CodexSourceConfig,
     args: &SelectionArgs,
     as_json: bool,
 ) -> Result<()> {
     let conn = open_readonly(t3_paths)?;
     let schema = check_schema_compatible(&conn, false)?;
     let existing = ExistingT3State::load_summary(&conn)?;
-    let (paths_to_load, explicit, prefiltered_skips) =
-        select_candidate_paths(claude_cfg, &existing, args)?;
+    let (candidates, explicit, prefiltered_skips) =
+        select_candidates(claude_cfg, codex_cfg, &existing, args)?;
 
     let opts = PlanOptions {
         include_t3_originated: args.include_t3_originated,
+        include_external_mirrors: args.include_external_mirrors,
         explicit_selection: explicit,
         import_settings: !args.no_settings,
         import_artifacts: !args.no_artifacts,
     };
 
-    let mut plans: Vec<SessionPlan> = Vec::with_capacity(paths_to_load.len());
+    let mut plans: Vec<SessionPlan> = Vec::with_capacity(candidates.len());
+    let mut seen_sessions: HashSet<(SourceKind, String)> = HashSet::new();
     let mut skipped_empty = 0usize;
-    for p in paths_to_load {
-        let s = match load_session_from_path(claude_cfg, &p) {
+    for cand in &candidates {
+        let s = match load_candidate_session(claude_cfg, codex_cfg, cand) {
             Ok(s) => s,
             Err(err) if !explicit && err.downcast_ref::<NoImportableTurnsError>().is_some() => {
                 skipped_empty += 1;
@@ -309,6 +533,9 @@ fn cmd_plan(
             }
             Err(err) => return Err(err),
         };
+        if !seen_sessions.insert((s.source, s.native_session_id.as_str().to_string())) {
+            continue;
+        }
         let mut sp = plan_session(&s, &existing, &opts);
         for sw in &schema.warnings {
             if !sp.warnings.contains(sw) {
@@ -326,17 +553,18 @@ fn cmd_plan(
         }
         if prefiltered_skips > 0 || skipped_empty > 0 {
             println!(
-                "Pre-filtered {} already-in-T3 / deleted / unmatched-t3-entrypoint / empty session(s).",
+                "Pre-filtered {} already-in-T3 / deleted / unmatched-t3-originated / external-mirror / empty session(s).",
                 prefiltered_skips + skipped_empty
             );
         }
         println!(
-            "{:<38} {:<20} {:<6} {:<6} {:<5} {:<5} TITLE",
-            "SESSION ID", "ACTION", "TURNS", "ITEMS", "ATTS", "ARTS"
+            "{:<7} {:<38} {:<22} {:<6} {:<6} {:<5} {:<5} TITLE",
+            "SOURCE", "SESSION ID", "ACTION", "TURNS", "ITEMS", "ATTS", "ARTS"
         );
         for p in &plans {
             println!(
-                "{:<38} {:<20} {:<6} {:<6} {:<5} {:<5} {}",
+                "{:<7} {:<38} {:<22} {:<6} {:<6} {:<5} {:<5} {}",
+                p.source.slug(),
                 sanitize_terminal(p.native_session_id.as_str()),
                 p.action.label(),
                 p.turn_count,
@@ -385,6 +613,7 @@ struct ApplySummaryOutput {
 fn cmd_apply(
     t3_paths: &T3Paths,
     claude_cfg: &ClaudeSourceConfig,
+    codex_cfg: &CodexSourceConfig,
     args: &t3_importer::cli::ApplyArgs,
     as_json: bool,
 ) -> Result<()> {
@@ -422,16 +651,17 @@ fn cmd_apply(
     };
 
     let mut existing = ExistingT3State::load_summary(&conn)?;
-    let (paths_to_load, explicit, prefiltered_skips) =
-        select_candidate_paths(claude_cfg, &existing, &args.selection)?;
+    let (candidates, explicit, prefiltered_skips) =
+        select_candidates(claude_cfg, codex_cfg, &existing, &args.selection)?;
     let opts = PlanOptions {
         include_t3_originated: args.selection.include_t3_originated,
+        include_external_mirrors: args.selection.include_external_mirrors,
         explicit_selection: explicit,
         import_settings: !args.selection.no_settings,
         import_artifacts: !args.selection.no_artifacts,
     };
 
-    let mut results = Vec::with_capacity(paths_to_load.len());
+    let mut results = Vec::with_capacity(candidates.len());
     let mut errors = Vec::new();
     let mut totals = ApplyMetrics::default();
     let mut created = 0usize;
@@ -439,15 +669,16 @@ fn cmd_apply(
     let mut noop = 0usize;
     let mut skipped = 0usize;
     let mut partial = 0usize;
+    let mut seen_sessions: HashSet<(SourceKind, String)> = HashSet::new();
 
     // Stream one session at a time so memory stays bounded and one bad file doesn't abort the batch.
-    for (idx, path) in paths_to_load.iter().enumerate() {
+    for (idx, cand) in candidates.iter().enumerate() {
         if !args.dry_run && mode == ApplyMode::Online && idx > 0 {
             // Yield briefly between sessions in online mode so active T3 turns get immediate SQLite write slots.
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let session = match load_session_from_path(claude_cfg, path) {
+        let session = match load_candidate_session(claude_cfg, codex_cfg, cand) {
             Ok(s) => s,
             Err(err) if !explicit && err.downcast_ref::<NoImportableTurnsError>().is_some() => {
                 skipped += 1;
@@ -455,12 +686,18 @@ fn cmd_apply(
             }
             Err(err) => {
                 errors.push(ApplyErrorEntry {
-                    path: path.display().to_string(),
+                    path: cand.display_label(),
                     error: format!("{err:#}"),
                 });
                 continue;
             }
         };
+        if !seen_sessions.insert((
+            session.source,
+            session.native_session_id.as_str().to_string(),
+        )) {
+            continue;
+        }
 
         if idx > 0 {
             existing.refresh_for_session(
@@ -502,7 +739,7 @@ fn cmd_apply(
             }
             Err(err) => {
                 errors.push(ApplyErrorEntry {
-                    path: path.display().to_string(),
+                    path: cand.display_label(),
                     error: format!("{err:#}"),
                 });
             }
@@ -516,7 +753,7 @@ fn cmd_apply(
         schema_warnings: schema.warnings.clone(),
         backup_dir,
         prefiltered_skips,
-        total_sessions: paths_to_load.len(),
+        total_sessions: candidates.len(),
         created,
         updated,
         noop,
@@ -577,7 +814,8 @@ fn cmd_apply(
         }
         for r in &summary.results {
             println!(
-                "  - {} -> {} [{}] ({})",
+                "  - [{}] {} -> {} [{}] ({})",
+                r.plan.source.slug(),
                 sanitize_terminal(r.plan.native_session_id.as_str()),
                 sanitize_terminal(r.plan.target_thread_id.as_str()),
                 r.effective_action,

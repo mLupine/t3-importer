@@ -5,7 +5,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::claude::path_guard::canonicalize_clean;
-use crate::id::{is_importer_id, thread_id};
+use crate::id::{importer_thread_driver, is_importer_id, thread_id};
 use crate::model::{NativeSessionId, SourceKind, T3ProjectId, T3RunId, T3ThreadId, ThreadState};
 
 #[derive(Debug, Clone)]
@@ -18,6 +18,7 @@ pub struct ExistingProject {
 #[derive(Debug, Clone)]
 pub struct NativeOwnerRecord {
     pub thread_id: T3ThreadId,
+    pub driver: Option<String>,
     pub deleted: bool,
     pub is_importer_owned: bool,
 }
@@ -113,29 +114,42 @@ impl ExistingT3State {
             }
         }
 
-        // 3. Dedup union: nativeThreadRef.nativeId from provider_threads + nativeThreadId from run_attempts.
+        // 3. Dedup union: nativeThreadRef.nativeId from provider_threads + nativeThreadId from run_attempts,
+        //    carrying the canonical driver (`claudeAgent`, `codex`, ...) so distinct sources sharing a UUID
+        //    never shadow or tombstone each other while custom instances (`claude_work`) remain deduped.
         let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT thread_id, json_extract(payload_json, '$.nativeThreadRef.nativeId')
+                "SELECT thread_id,
+                        json_extract(payload_json, '$.nativeThreadRef.nativeId'),
+                        COALESCE(driver, json_extract(payload_json, '$.nativeThreadRef.driver'))
                  FROM orchestration_v2_projection_provider_threads
                  WHERE thread_id IS NOT NULL
                    AND json_valid(payload_json)
                    AND json_extract(payload_json, '$.nativeThreadRef.nativeId') IS NOT NULL",
             )?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
             for row in rows {
-                let (tid_s, native_id) = row?;
+                let (tid_s, native_id, pt_driver) = row?;
                 if seen_pairs.insert((native_id.clone(), tid_s.clone()))
                     && let Some(meta) = state.thread_meta_by_id.get(&tid_s)
                 {
+                    let resolved_driver = pt_driver
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| importer_thread_driver(&tid_s).map(ToOwned::to_owned));
                     state
                         .native_owners_by_id
                         .entry(native_id)
                         .or_default()
                         .push(NativeOwnerRecord {
                             thread_id: meta.thread_id.clone(),
+                            driver: resolved_driver,
                             deleted: meta.deleted,
                             is_importer_owned: is_importer_id(&tid_s),
                         });
@@ -144,25 +158,38 @@ impl ExistingT3State {
         }
         {
             let mut stmt = conn.prepare(
-                "SELECT thread_id, json_extract(payload_json, '$.nativeThreadId')
-                 FROM orchestration_v2_projection_run_attempts
-                 WHERE thread_id IS NOT NULL
-                   AND json_valid(payload_json)
-                   AND json_extract(payload_json, '$.nativeThreadId') IS NOT NULL",
+                "SELECT ra.thread_id,
+                        json_extract(ra.payload_json, '$.nativeThreadId'),
+                        COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver'))
+                 FROM orchestration_v2_projection_run_attempts ra
+                 LEFT JOIN orchestration_v2_projection_provider_threads pt
+                   ON pt.provider_thread_id = ra.provider_thread_id
+                 WHERE ra.thread_id IS NOT NULL
+                   AND json_valid(ra.payload_json)
+                   AND json_extract(ra.payload_json, '$.nativeThreadId') IS NOT NULL",
             )?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
             for row in rows {
-                let (tid_s, native_id) = row?;
+                let (tid_s, native_id, pt_driver) = row?;
                 if seen_pairs.insert((native_id.clone(), tid_s.clone()))
                     && let Some(meta) = state.thread_meta_by_id.get(&tid_s)
                 {
+                    let resolved_driver = pt_driver
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| importer_thread_driver(&tid_s).map(ToOwned::to_owned));
                     state
                         .native_owners_by_id
                         .entry(native_id)
                         .or_default()
                         .push(NativeOwnerRecord {
                             thread_id: meta.thread_id.clone(),
+                            driver: resolved_driver,
                             deleted: meta.deleted,
                             is_importer_owned: is_importer_id(&tid_s),
                         });
@@ -369,14 +396,22 @@ impl ExistingT3State {
             };
         }
 
-        // 2. Check dedup union across provider_threads and run_attempts.
+        // 2. Check dedup union across provider_threads and run_attempts (scoped to matching driver
+        //    so distinct drivers like Claude and Codex sharing a UUID never collide or cross-tombstone).
+        let target_driver = source.t3_driver();
         if let Some(owners) = self.native_owners_by_id.get(native_id.as_str()) {
-            if let Some(active_t3) = owners.iter().find(|o| !o.deleted && !o.is_importer_owned) {
+            let matching =
+                |o: &&NativeOwnerRecord| o.driver.as_deref().is_none_or(|d| d == target_driver);
+            if let Some(active_t3) = owners
+                .iter()
+                .filter(matching)
+                .find(|o| !o.deleted && !o.is_importer_owned)
+            {
                 return ThreadState::T3Owned {
                     thread_id: active_t3.thread_id.clone(),
                 };
             }
-            if let Some(deleted_any) = owners.iter().find(|o| o.deleted) {
+            if let Some(deleted_any) = owners.iter().filter(matching).find(|o| o.deleted) {
                 return ThreadState::Deleted {
                     thread_id: deleted_any.thread_id.clone(),
                 };

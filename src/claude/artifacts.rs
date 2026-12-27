@@ -406,6 +406,7 @@ fn build_artifact(
         copy_into_bundle,
         size_bytes,
         sha256,
+        inline_content: None,
     })
 }
 
@@ -562,7 +563,7 @@ pub fn collect_project_settings(
     }
 }
 
-fn is_valid_t3_mcp_name(name: &str) -> bool {
+pub(crate) fn is_valid_t3_mcp_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= MAX_MCP_NAME_LEN
@@ -652,7 +653,7 @@ fn merge_mcp_servers<F>(
     }
 }
 
-fn is_sensitive_env_entry(key: &str, value: &str) -> bool {
+pub(crate) fn is_sensitive_env_entry(key: &str, value: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     let by_name = [
         "KEY",

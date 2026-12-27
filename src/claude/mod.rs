@@ -149,6 +149,7 @@ pub fn discover_sessions(cfg: &ClaudeSourceConfig) -> Result<Vec<DiscoveredSessi
                 cwd: probe.cwd,
                 title: probe.title,
                 entrypoint: probe.entrypoint,
+                is_external_mirror: false,
                 file_bytes,
                 modified_at,
                 subagent_count,

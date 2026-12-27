@@ -69,11 +69,18 @@ pub fn sync_sidecar_artifacts(
         if needs_copy && !dry_run {
             fs::create_dir_all(&target_dir)
                 .with_context(|| format!("creating {}", target_dir.display()))?;
-            let bytes = fs::read(&art.source_path).with_context(|| {
-                format!("reading sidecar artifact {}", art.source_path.display())
-            })?;
+            let disk_bytes;
+            let bytes: &[u8] = match &art.inline_content {
+                Some(inline) => inline.as_slice(),
+                None => {
+                    disk_bytes = fs::read(&art.source_path).with_context(|| {
+                        format!("reading sidecar artifact {}", art.source_path.display())
+                    })?;
+                    disk_bytes.as_slice()
+                }
+            };
             let mut tmp = NamedTempFile::new_in(&target_dir)?;
-            tmp.write_all(&bytes)?;
+            tmp.write_all(bytes)?;
             tmp.as_file().sync_all()?;
             tmp.persist(&target_path).map_err(|e| {
                 anyhow::anyhow!("persisting artifact {}: {}", target_path.display(), e.error)
@@ -118,6 +125,7 @@ pub fn sync_sidecar_artifacts(
                         copy_into_bundle: true,
                         size_bytes,
                         sha256: None,
+                        inline_content: None,
                     },
                     target_path: p,
                     copied: false,

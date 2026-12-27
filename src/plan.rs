@@ -9,6 +9,7 @@ use crate::t3::read::ExistingT3State;
 #[derive(Debug, Clone, Default)]
 pub struct PlanOptions {
     pub include_t3_originated: bool,
+    pub include_external_mirrors: bool,
     pub explicit_selection: bool,
     pub import_settings: bool,
     pub import_artifacts: bool,
@@ -39,6 +40,9 @@ pub enum PlanAction {
     SkipT3Originated {
         reason: String,
     },
+    SkipExternalMirror {
+        reason: String,
+    },
 }
 
 impl PlanAction {
@@ -50,6 +54,7 @@ impl PlanAction {
             Self::SkipContinued { .. } => "skip:continued",
             Self::SkipDeleted { .. } => "skip:deleted",
             Self::SkipT3Originated { .. } => "skip:t3-originated",
+            Self::SkipExternalMirror { .. } => "skip:external-mirror",
         }
     }
 
@@ -135,13 +140,24 @@ pub fn plan_session(
             )
         }
         ThreadState::Absent => {
-            if session.entrypoint.is_t3_originated()
+            if session.is_external_mirror
+                && !opts.include_external_mirrors
+                && !opts.explicit_selection
+            {
+                (
+                    PlanAction::SkipExternalMirror {
+                        reason: "session is a flattened external mirror imported by Codex Desktop; pass --include-external-mirrors or --session <id> to import"
+                            .to_string(),
+                    },
+                    false,
+                )
+            } else if session.entrypoint.is_t3_originated()
                 && !opts.include_t3_originated
                 && !opts.explicit_selection
             {
                 (
                     PlanAction::SkipT3Originated {
-                        reason: "session has entrypoint=t3-code and is absent from statev2.sqlite (likely purged or spawned from T3); pass --include-t3-originated or --session <id> to import"
+                        reason: "session originated from T3 Code and is absent from statev2.sqlite (likely purged or spawned from T3); pass --include-t3-originated or --session <id> to import"
                             .to_string(),
                     },
                     false,
@@ -205,6 +221,7 @@ fn count_session_elements(session: &CanonicalSession) -> (usize, usize, usize) {
             items += 1;
             match item {
                 crate::model::CanonicalItem::AssistantMessage { attachments: a, .. }
+                | crate::model::CanonicalItem::SteeringUserMessage { attachments: a, .. }
                 | crate::model::CanonicalItem::CommandExecution { attachments: a, .. }
                 | crate::model::CanonicalItem::WebSearch { attachments: a, .. }
                 | crate::model::CanonicalItem::DynamicTool { attachments: a, .. } => {

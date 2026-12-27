@@ -8,7 +8,7 @@ use crate::model::SourceKind;
 #[command(
     name = "t3-importer",
     version,
-    about = "Full-fidelity, idempotent importer of Claude Code (and future AI agent) sessions into T3 Code"
+    about = "Full-fidelity, idempotent importer of Claude Code and Codex sessions into T3 Code"
 )]
 pub struct Cli {
     /// Override T3 Code base directory (default: $T3CODE_HOME or ~/.t3).
@@ -19,6 +19,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub claude_home: Option<PathBuf>,
 
+    /// Override Codex home directory (default: $CODEX_HOME or ~/.codex).
+    #[arg(long, global = true)]
+    pub codex_home: Option<PathBuf>,
+
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     pub json: bool,
@@ -27,23 +31,25 @@ pub struct Cli {
     pub command: Commands,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SourceArg {
     Claude,
     Codex,
+    All,
     Opencode,
     Antigravity,
     GrokBuild,
 }
 
 impl SourceArg {
-    pub fn to_source_kind(self) -> SourceKind {
+    pub fn resolved_sources(self) -> Vec<SourceKind> {
         match self {
-            Self::Claude => SourceKind::ClaudeCode,
-            Self::Codex => SourceKind::Codex,
-            Self::Opencode => SourceKind::OpenCode,
-            Self::Antigravity => SourceKind::Antigravity,
-            Self::GrokBuild => SourceKind::GrokBuild,
+            Self::Claude => vec![SourceKind::ClaudeCode],
+            Self::Codex => vec![SourceKind::Codex],
+            Self::All => vec![SourceKind::ClaudeCode, SourceKind::Codex],
+            Self::Opencode => vec![SourceKind::OpenCode],
+            Self::Antigravity => vec![SourceKind::Antigravity],
+            Self::GrokBuild => vec![SourceKind::GrokBuild],
         }
     }
 }
@@ -97,9 +103,13 @@ pub struct SelectionArgs {
     #[arg(long)]
     pub project: Option<PathBuf>,
 
-    /// Also import unmatched sessions whose entrypoint is `t3-code`.
+    /// Also import unmatched sessions whose entrypoint/originator is T3 Code.
     #[arg(long)]
     pub include_t3_originated: bool,
+
+    /// Also import flattened external agent mirrors (e.g. Claude sessions mirrored into Codex Desktop).
+    #[arg(long)]
+    pub include_external_mirrors: bool,
 
     /// Skip merging per-project settings into T3 Code's settings.json.
     #[arg(long)]

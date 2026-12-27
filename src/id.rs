@@ -19,6 +19,21 @@ pub fn is_importer_id(id: &str) -> bool {
     id.starts_with(IMPORTER_PREFIX)
 }
 
+pub fn importer_thread_driver(id: &str) -> Option<&'static str> {
+    let rest = id
+        .strip_prefix("t3-importer:v1:thread:")
+        .or_else(|| id.strip_prefix("t3-importer:v1:subagent-thread:"))?;
+    let slug = rest.split(':').next()?;
+    match slug {
+        "claude" => Some(SourceKind::ClaudeCode.t3_driver()),
+        "codex" => Some(SourceKind::Codex.t3_driver()),
+        "opencode" => Some(SourceKind::OpenCode.t3_driver()),
+        "antigravity" => Some(SourceKind::Antigravity.t3_driver()),
+        "grok-build" => Some(SourceKind::GrokBuild.t3_driver()),
+        _ => None,
+    }
+}
+
 pub fn sha256_bytes(bytes: &[u8]) -> ContentSha256 {
     let digest = Sha256::digest(bytes);
     ContentSha256::new(hex::encode(digest)).expect("hex sha256 is non-empty")
@@ -74,6 +89,18 @@ pub fn provider_thread_id(source: SourceKind, native_id: &NativeSessionId) -> T3
         "{IMPORTER_PREFIX}provider-thread:{}:{}",
         source.t3_driver(),
         sanitize_segment(native_id.as_str())
+    ))
+    .expect("non-empty")
+}
+
+pub fn subagent_provider_thread_id(
+    source: SourceKind,
+    subagent_tid: &T3ThreadId,
+) -> T3ProviderThreadId {
+    T3ProviderThreadId::new(format!(
+        "{IMPORTER_PREFIX}provider-thread:{}:subagent:{}",
+        source.t3_driver(),
+        sha256_short(subagent_tid.as_str())
     ))
     .expect("non-empty")
 }

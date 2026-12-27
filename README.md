@@ -2,7 +2,7 @@
 
 # t3-importer
 
-Full-fidelity, strictly idempotent Rust CLI for importing existing Claude Code sessions (and future Codex, OpenCode, Antigravity, and Grok Build sessions) into [T3 Code](https://t3.codes).
+Full-fidelity, strictly idempotent Rust CLI for importing existing **Claude Code** and **Codex** sessions (and future OpenCode, Antigravity, and Grok Build sessions) into [T3 Code](https://t3.codes).
 
 > **Unofficial community tool:** `t3-importer` is an independent open-source utility and is not affiliated with or endorsed by T3 Code. It writes directly to T3 Code's local `userdata/statev2.sqlite` database and is tested against **schema migrations `163`–`188`** (minimum `163`, latest tested `188`). By default, `apply` refuses to write to newer untested schema versions unless `--allow-untested-schema` is explicitly passed. Always take a `--backup ~/.t3/backups` before bulk imports.
 
@@ -14,26 +14,26 @@ Full-fidelity, strictly idempotent Rust CLI for importing existing Claude Code s
 
 ## What it imports
 
-| Category | Source (Claude Code) | Target (T3 Code) |
-|---|---|---|
-| Projects & worktrees | `cwd`, `.git` worktree detection | `projection_projects` (matched by canonical `workspace_root` first) + `project.created` event |
-| Threads & metadata | `sessionId`, `custom-title`, `ai-title`, `gitBranch`, `permissionMode`, `mode`, `pr-link` | `orchestration_v2_projection_threads` + `thread.created` event |
-| Native resume binding | Claude session UUID + last assistant UUID per turn | `orchestration_v2_projection_provider_{sessions,threads,turns}` + `provider_session_bindings` + `run_attempts.nativeThreadId` |
-| Full timeline | DAG active-chain walk (`uuid`/`parentUuid` + `logicalParentUuid` across `compact_boundary`), thinking, Bash, Edit/Write/MultiEdit unified diffs, Read/Glob/Grep/MCP tools, TodoWrite, ExitPlanMode, AskUserQuestion, compaction, errors, queued prompts, notices | `orchestration_v2_projection_{runs,run_attempts,nodes,messages,turn_items,plans}` + `turn_item_positions` + FTS5 (`search_text` + `cjk_bigrams`) |
-| Subagents | `<session>/subagents/**/agent-*.jsonl` + `.meta.json` (including nested workflow subagents) | `orchestration_v2_projection_subagents` + recursively imported child thread (`lineage.relationshipToParent = "subagent"`) |
-| Images & documents | Inline base64/text/URL `image` and `document` blocks in user turns and `tool_result`s | Content-addressed atomic writes in `~/.t3/userdata/attachments/` (without duplicating multi-MB base64 inside `turn_items`) + inline `t3-context://v1/image/...` records |
-| Scratchpads, plans, tool results, file history, memory | Strictly contained, non-symlink files under `/tmp/claude*` scratchpads, `~/.claude/plans/`, `<session>/tool-results/`, `<session>/workflows/`, `~/.claude/file-history/<session>/`, `<project>/memory/` | Atomic content-hashed mirror under `~/.t3/imported/claude/<session-id>/` (memory files linked in place) + one trailing `system_notice` listing all files |
-| Per-project settings | `~/.claude.json`, `<project>/.mcp.json`, `<project>/.claude/settings{,.local}.json` | Non-destructive merge into `~/.t3/userdata/settings.json` `projectSettingsOverrides[project_id]` (respects user deletions on re-import) |
+| Category | Source (Claude Code) | Source (Codex) | Target (T3 Code) |
+|---|---|---|---|
+| Projects & worktrees | `cwd`, `.git` worktree detection | `threads.cwd` / `session_meta.cwd`, `.git` worktree detection | `projection_projects` (matched by canonical `workspace_root` first) + `project.created` event |
+| Threads & metadata | `sessionId`, `custom-title`, `ai-title`, `gitBranch`, `permissionMode`, `mode`, `pr-link` | Both rotated SQLite threads (`state_*.sqlite` + `thread_history_*.sqlite`) and `.jsonl` rollouts (`sessions/` + `archived_sessions/`), `name` / `title`, `git_branch`, `approval_policy` + `sandbox_policy`, PR URLs | `orchestration_v2_projection_threads` + `thread.created` event |
+| Native resume binding | Claude session UUID + weak turn UUID | Codex thread UUID + strong native `turn_id` (`driver = "codex"`) | `orchestration_v2_projection_provider_{sessions,threads,turns}` + `provider_session_bindings` + `run_attempts.nativeThreadId` |
+| Full timeline | DAG active-chain walk (`uuid`/`parentUuid` + `logicalParentUuid` across `compact_boundary`), thinking, Bash, Edit/Write/MultiEdit unified diffs, Read/Glob/Grep/MCP tools, TodoWrite, ExitPlanMode, AskUserQuestion, compaction, errors, queued prompts, notices | `thread_items` + `item_completed` + classic CLI `response_item` (`commandExecution` / `exec_command`, `fileChange` / `apply_patch`, `mcpToolCall`, `webSearch`, `reasoning`, `plan`, `update_plan`, `request_user_input`, `contextCompaction`, review mode notices, `thread_rolled_back`, token usage) | `orchestration_v2_projection_{runs,run_attempts,nodes,messages,turn_items,plans}` + `turn_item_positions` + FTS5 (`search_text` + `cjk_bigrams`) |
+| Subagents | `<session>/subagents/**/agent-*.jsonl` + `.meta.json` (including nested workflow subagents) | `thread_spawn_edges` + `collabAgentToolCall` / `subAgentActivity` / `spawn_agent` child rollouts (stripping forked `inherited_user_message` parent history) | `orchestration_v2_projection_subagents` + recursively imported child thread (`lineage.relationshipToParent = "subagent"`) |
+| Images & documents | Inline base64/text/URL `image` and `document` blocks in user turns and `tool_result`s | Inline `data:image/...;base64,...` and contained `~/.codex/attachments` `localImage` / `imageView` blocks | Content-addressed atomic writes in `~/.t3/userdata/attachments/` (without duplicating multi-MB base64 inside `turn_items`) + inline `t3-context://v1/image/...` records |
+| Sidecar artifacts, memories & goals | Strictly contained, non-symlink files under `/tmp/claude*` scratchpads, `~/.claude/plans/`, `<session>/tool-results/`, `<session>/workflows/`, `~/.claude/file-history/<session>/`, `<project>/memory/` | `memories_*.sqlite` (`stage1_outputs` rollout summaries & raw memories) + `~/.codex/memories/rollout_summaries/`, `goals_*.sqlite` (`thread_goals`), and contained `~/.codex/attachments/` files | Atomic content-hashed mirror under `~/.t3/imported/<source>/<session-id>/` (on-disk memory files linked in place) + one trailing `system_notice` listing all files |
+| Per-project settings | `~/.claude.json`, `<project>/.mcp.json`, `<project>/.claude/settings{,.local}.json` | `~/.codex/config.toml` (`model`, `reasoningEffort`, `serviceTier`, `mcp_servers`, project `trust_level`) + `<project>/.codex/config.toml` | Non-destructive merge into `~/.t3/userdata/settings.json` `projectSettingsOverrides[project_id]` (respects user deletions on re-import) |
 
 ## Safety, security & idempotency guarantees
 
 - **No separate thread ledger DB:** All importer-owned rows carry the `t3-importer:v1:` prefix, so thread ownership is derived directly from `statev2.sqlite`.
-- **Five explicit thread states:** `Absent`, `Imported`, `Continued` (sealed — zero writes once T3 Code appends its own runs), `T3Owned` (deduped across the union of `provider_threads` and `run_attempts` across all provider instances), and `Deleted` (tombstones are never resurrected).
+- **Five explicit thread states + external mirror dedup:** `Absent`, `Imported`, `Continued` (sealed — zero writes once T3 Code appends its own runs), `T3Owned` (deduped across the union of `provider_threads` and `run_attempts` across all provider instances), and `Deleted` (tombstones are never resurrected). Flattened Claude mirrors created by Codex Desktop (`external_agent_session_imports.json` / `external-import-turn-*`) and unmatched T3-originated sessions (`entrypoint=t3-code` / `originator="T3 Code"`) are automatically skipped by default.
 - **Strict file & config trust boundaries:**
-  - `<persisted-output>` hydration is restricted to non-symlink regular files canonicalizing inside that session's own `tool-results/` directory and capped at 256 KB on read.
+  - Claude `<persisted-output>` hydration is restricted to non-symlink regular files canonicalizing inside that session's own `tool-results/` directory and capped at 256 KB on read; Codex `localImage` / `imageView` hydration is restricted to non-symlink regular files inside `~/.codex/attachments/`.
   - Sidecar artifact paths reject relative paths, `..` traversal, symlinks, repo-interior files, and cross-UID `/tmp` files.
-  - Servers from checked-in `<project>/.mcp.json` are imported with **`enabled: false`** unless explicitly approved in user-owned `~/.claude.json` (`enabledMcpjsonServers` / `enableAllProjectMcpServers`).
-  - Project-interior `<project>/.claude/settings.json` and `<project>/.claude/settings.local.json` can never elevate a project above `approval-required` (a cloned repo or archive can ship either file); Claude's `dontAsk` mode also maps to `approval-required`.
+  - Servers from checked-in `<project>/.mcp.json` or `<project>/.codex/config.toml` are imported with **`enabled: false`** (unless `.mcp.json` was explicitly approved in user-owned `~/.claude.json`).
+  - Project-interior `<project>/.claude/settings{,.local}.json` and `<project>/.codex/config.toml` can never elevate a project above `approval-required` (and Codex projects only receive elevated default runtime modes when explicitly marked `trust_level = "trusted"` in user-owned `~/.codex/config.toml`).
 - **Online-safe by default:** `apply` automatically detects whether T3 Code is running (`userdata/server-owner.sqlite`). When T3 Code is live, it runs in **online mode** — diffing rows on a lock-free WAL snapshot outside `BEGIN IMMEDIATE` (taking **0 ms** write lock on no-change re-runs), committing both writes and stale-row prunes in short bounded chunks (~80 ops / ~1 MB per chunk with `SQLITE_BUSY` retries and `PRAGMA wal_autocheckpoint = 0` so T3's 5 s `busy_timeout` is never starved), re-verifying schema migration ID + ownership/deleted/continued/active-run guards inside every transaction, creating new on-disk projects via `t3 project add`, publishing created/updated threads through the live T3 server (`t3 thread configure`) so connected sidebars show them immediately, and writing post-notify `thread.created` refresh anchors for mutated top-level and child subagent threads so reconnecting/reopening an open thread tab loads the fresh snapshot (provided no subsequent live event on that thread advanced the open tab's cursor past the anchor; closing/reopening without a stale cursor always loads the full snapshot). Pass `--offline-only` to require the exclusive `server-owner.sqlite` lock.
 - **Private WAL-safe backups (`0700` / `0600`):** `--backup <dir>` rejects symlinked backup directories, creates `0700` directories and `0600` database files, pins a read-only WAL snapshot, and copies `statev2.sqlite` + `-wal` via `/bin/cp -c` on macOS (instant copy-on-write clone on APFS; full copy on non-APFS volumes) or `cp --reflink=always` on Linux — falling back to a snapshot-pinned SQLite online backup when CoW clone is unavailable — and verifies the backup opens cleanly.
 - **Zero-mutation re-runs & incremental sync:** Every SQLite upsert uses `ON CONFLICT DO UPDATE` with payload-change guards (never `INSERT OR REPLACE`, preserving rowids for FTS5 and count triggers). Re-running on an unchanged session performs 0 writes; re-running after new Claude turns appends only the delta while preserving user-renamed titles, model changes, PR links, pins, and settled state.
@@ -45,24 +45,28 @@ cargo build --release
 ```
 
 ```bash
-# 1. Discover and classify all Claude Code sessions (read-only, safe while T3 is open)
-./target/release/t3-importer scan
+# 1. Discover and classify sessions (read-only, safe while T3 is open)
+./target/release/t3-importer scan                  # Claude Code (default)
+./target/release/t3-importer scan --source codex   # Codex (SQLite history + rollout JSONLs)
+./target/release/t3-importer scan --source all     # Both Claude Code and Codex
 
 # 2. Preview exact import / update actions (read-only)
 ./target/release/t3-importer plan --all
+./target/release/t3-importer plan --source codex --all
+./target/release/t3-importer plan --source all --all
 
 # 3. Simulate full row-level diff without mutating any files or database (read-only)
-./target/release/t3-importer apply --all --dry-run
+./target/release/t3-importer apply --source all --all --dry-run
 
 # 4. Apply directly while T3 Code is running (with a private WAL-safe backup in ~/.t3/backups)
-./target/release/t3-importer apply --all --backup ~/.t3/backups
+./target/release/t3-importer apply --source all --all --backup ~/.t3/backups
 
 # Or require T3 Code to be closed (exclusive lock mode)
-./target/release/t3-importer apply --all --offline-only
+./target/release/t3-importer apply --source codex --all --offline-only
 
-# Import or update one specific session (or an explicit JSONL file)
-./target/release/t3-importer apply --session <session-uuid>
-./target/release/t3-importer apply --file /path/to/session.jsonl
+# Import or update one specific session (or an explicit JSONL / rollout file)
+./target/release/t3-importer apply --source codex --session <thread-uuid>
+./target/release/t3-importer apply --file /path/to/rollout-2026-12-27-uuid.jsonl
 
 # 5. Verify counts, positions, FTS5, events, referential integrity, and attachments (read-only)
 ./target/release/t3-importer verify
@@ -72,8 +76,12 @@ cargo build --release
 
 | Variable / Flag | Purpose |
 |---|---|
+| `--source <claude\|codex\|all>` | Source agent(s) to scan, plan, or import (default: `claude`; `--file` auto-detects Codex rollouts) |
 | `T3CODE_HOME` / `--t3-home <DIR>` | Override T3 Code data root (default: `~/.t3`) |
 | `CLAUDE_CONFIG_DIR` / `--claude-home <DIR>` | Override Claude Code config root (default: `~/.claude`) |
+| `CODEX_HOME` / `--codex-home <DIR>` | Override Codex data/config root (default: `~/.codex`) |
+| `--include-external-mirrors` | Also import flattened Claude mirrors imported by Codex Desktop (`external_agent_session_imports.json`) |
+| `--include-t3-originated` | Also import unmatched sessions originally spawned by T3 Code |
 | `T3_BIN` | Override path to `t3` CLI binary used for online live notifications |
 | `--strict-schema` | Refuse `apply` unless `statev2.sqlite` is at the exact latest tested migration (`188`) |
 | `--allow-untested-schema` | Allow `apply` to write when `statev2.sqlite` has migrated past `188` |

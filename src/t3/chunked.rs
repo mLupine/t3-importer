@@ -1164,8 +1164,10 @@ pub fn check_thread_write_guard_windowed(
     }
 
     if existing_deleted.is_none() && check_native_ownership_if_new {
-        // Deliberately NO `provider = ?` filter: T3 stores `providerInstanceId` (e.g. `claude_work`)
-        // in `provider`, so filtering on `'claudeAgent'` would miss custom Claude instances!
+        // Scope to matching canonical `driver` (`claudeAgent` vs `codex`) so distinct sources
+        // sharing a UUID never block each other, while deliberately NOT filtering on `provider`
+        // (`providerInstanceId`, e.g. `claude_work`) so custom instances are still caught!
+        let expected_driver = crate::id::importer_thread_driver(tid.as_str());
         let other_owner: Option<String> = if let Some(win) = race_window {
             conn.query_row(
                 "SELECT t.thread_id
@@ -1175,7 +1177,11 @@ pub fn check_thread_write_guard_windowed(
                    AND json_valid(pt.payload_json)
                    AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?1
                    AND pt.thread_id <> ?2
+                   AND t.thread_id NOT LIKE 't3-importer:v1:%'
                    AND t.deleted_at IS NULL
+                   AND (?6 IS NULL
+                        OR COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver')) IS NULL
+                        OR COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver')) = ?6)
                  UNION
                  SELECT t.thread_id
                  FROM orchestration_v2_projection_threads t
@@ -1183,26 +1189,42 @@ pub fn check_thread_write_guard_windowed(
                  WHERE t.deleted_at IS NULL
                    AND (t.updated_at >= ?5 OR pt.updated_at >= ?5)
                    AND pt.thread_id <> ?2
+                   AND t.thread_id NOT LIKE 't3-importer:v1:%'
                    AND json_valid(pt.payload_json)
                    AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?1
+                   AND (?6 IS NULL
+                        OR COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver')) IS NULL
+                        OR COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver')) = ?6)
                  UNION
                  SELECT t.thread_id
                  FROM orchestration_v2_projection_run_attempts ra
                  JOIN orchestration_v2_projection_threads t ON t.thread_id = ra.thread_id
+                 LEFT JOIN orchestration_v2_projection_provider_threads pt_ra
+                   ON pt_ra.provider_thread_id = ra.provider_thread_id
                  WHERE ra.rowid > ?4
                    AND json_valid(ra.payload_json)
                    AND json_extract(ra.payload_json, '$.nativeThreadId') = ?1
                    AND ra.thread_id <> ?2
+                   AND t.thread_id NOT LIKE 't3-importer:v1:%'
                    AND t.deleted_at IS NULL
+                   AND (?6 IS NULL
+                        OR COALESCE(pt_ra.driver, json_extract(pt_ra.payload_json, '$.nativeThreadRef.driver')) IS NULL
+                        OR COALESCE(pt_ra.driver, json_extract(pt_ra.payload_json, '$.nativeThreadRef.driver')) = ?6)
                  UNION
                  SELECT t.thread_id
                  FROM orchestration_v2_projection_threads t
                  JOIN orchestration_v2_projection_run_attempts ra ON ra.thread_id = t.thread_id
+                 LEFT JOIN orchestration_v2_projection_provider_threads pt_ra
+                   ON pt_ra.provider_thread_id = ra.provider_thread_id
                  WHERE t.deleted_at IS NULL
                    AND t.updated_at >= ?5
                    AND ra.thread_id <> ?2
+                   AND t.thread_id NOT LIKE 't3-importer:v1:%'
                    AND json_valid(ra.payload_json)
                    AND json_extract(ra.payload_json, '$.nativeThreadId') = ?1
+                   AND (?6 IS NULL
+                        OR COALESCE(pt_ra.driver, json_extract(pt_ra.payload_json, '$.nativeThreadRef.driver')) IS NULL
+                        OR COALESCE(pt_ra.driver, json_extract(pt_ra.payload_json, '$.nativeThreadRef.driver')) = ?6)
                  LIMIT 1",
                 params![
                     native_session_id,
@@ -1210,6 +1232,7 @@ pub fn check_thread_write_guard_windowed(
                     win.max_pt_rowid_before_precheck,
                     win.max_ra_rowid_before_precheck,
                     win.updated_since_iso.as_str(),
+                    expected_driver,
                 ],
                 |r| r.get(0),
             )
@@ -1222,17 +1245,27 @@ pub fn check_thread_write_guard_windowed(
                  WHERE json_valid(pt.payload_json)
                    AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?1
                    AND pt.thread_id <> ?2
+                   AND t.thread_id NOT LIKE 't3-importer:v1:%'
                    AND t.deleted_at IS NULL
+                   AND (?3 IS NULL
+                        OR COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver')) IS NULL
+                        OR COALESCE(pt.driver, json_extract(pt.payload_json, '$.nativeThreadRef.driver')) = ?3)
                  UNION
                  SELECT t.thread_id
                  FROM orchestration_v2_projection_run_attempts ra
                  JOIN orchestration_v2_projection_threads t ON t.thread_id = ra.thread_id
+                 LEFT JOIN orchestration_v2_projection_provider_threads pt_ra
+                   ON pt_ra.provider_thread_id = ra.provider_thread_id
                  WHERE json_valid(ra.payload_json)
                    AND json_extract(ra.payload_json, '$.nativeThreadId') = ?1
                    AND ra.thread_id <> ?2
+                   AND t.thread_id NOT LIKE 't3-importer:v1:%'
                    AND t.deleted_at IS NULL
+                   AND (?3 IS NULL
+                        OR COALESCE(pt_ra.driver, json_extract(pt_ra.payload_json, '$.nativeThreadRef.driver')) IS NULL
+                        OR COALESCE(pt_ra.driver, json_extract(pt_ra.payload_json, '$.nativeThreadRef.driver')) = ?3)
                  LIMIT 1",
-                params![native_session_id, tid.as_str()],
+                params![native_session_id, tid.as_str(), expected_driver],
                 |r| r.get(0),
             )
             .optional()?
