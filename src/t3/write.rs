@@ -764,7 +764,9 @@ fn prepare_thread_tree(
     let ps_id = provider_session_id(session.source, tid);
     let pt_id = if matches!(
         session.source,
-        crate::model::SourceKind::Codex | crate::model::SourceKind::OpenCode
+        crate::model::SourceKind::Codex
+            | crate::model::SourceKind::OpenCode
+            | crate::model::SourceKind::Antigravity
     ) && parent_lineage.is_some()
     {
         subagent_provider_thread_id(session.source, tid)
@@ -2036,6 +2038,7 @@ fn prepare_thread_tree(
                                 session.source,
                                 crate::model::SourceKind::Codex
                                     | crate::model::SourceKind::OpenCode
+                                    | crate::model::SourceKind::Antigravity
                             ) =>
                         {
                             Some(subagent_provider_thread_id(session.source, ctid).into_inner())
@@ -2821,8 +2824,108 @@ fn driver_capabilities_json(source: crate::model::SourceKind) -> Value {
     match source {
         crate::model::SourceKind::Codex => codex_capabilities_json(),
         crate::model::SourceKind::OpenCode => opencode_capabilities_json(),
+        crate::model::SourceKind::Antigravity => antigravity_capabilities_json(),
         _ => claude_agent_capabilities_json(),
     }
+}
+
+fn antigravity_capabilities_json() -> Value {
+    json!({
+        "sessions": {
+            "supportsMultipleProviderThreadsPerSession": false,
+            "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true,
+            "supportsRuntimeModeSwitchInSession": true,
+            "pendingRequestsSurviveRestart": false
+        },
+        "threads": {
+            "canCreateEmptyThread": true,
+            "canReadThreadSnapshot": true,
+            "canRollbackThread": true,
+            "canForkThread": true,
+            "canForkFromTurn": false,
+            "canForkFromSubagentThread": false,
+            "exposesNativeThreadId": true
+        },
+        "turns": {
+            "supportsNativeGoals": true,
+            "exposesNativeTurnId": false,
+            "emitsTurnStarted": true,
+            "emitsTurnCompleted": true,
+            "supportsInterrupt": true,
+            "supportsNativeResume": false,
+            "supportsActiveSteering": true,
+            "supportsSteeringByInterruptRestart": true,
+            "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"
+        },
+        "streaming": {
+            "streamsAssistantText": true,
+            "streamsReasoning": true,
+            "streamsToolOutput": true,
+            "streamsPlanText": false,
+            "emitsMessageCompleted": true
+        },
+        "tools": {
+            "exposesToolItemIds": true,
+            "emitsToolStarted": true,
+            "emitsToolCompleted": true,
+            "emitsToolOutput": true,
+            "supportsMcpTools": true,
+            "supportsDynamicToolCallbacks": false,
+            "supportsBackgroundWait": true
+        },
+        "approvals": {
+            "supportsCommandApproval": true,
+            "supportsFileReadApproval": true,
+            "supportsFileChangeApproval": true,
+            "supportsApplyPatchApproval": false,
+            "approvalsHaveNativeRequestIds": false,
+            "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": false
+        },
+        "planning": {
+            "emitsPlanUpdated": true,
+            "emitsTodoList": true,
+            "emitsProposedPlan": false,
+            "supportsStructuredQuestions": true,
+            "planDeltasHaveItemIds": false
+        },
+        "subagents": {
+            "supportsSubagents": true,
+            "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": false,
+            "canWaitForSubagents": false,
+            "canCloseSubagents": false,
+            "canForkSubagentThread": false
+        },
+        "context": {
+            "acceptsSystemContext": false,
+            "acceptsDeveloperContext": false,
+            "acceptsSyntheticUserContext": true,
+            "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true,
+            "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true,
+            "maxRecommendedHandoffChars": null
+        },
+        "checkpointing": {
+            "appCanCheckpointFilesystem": true,
+            "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": false,
+            "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": true
+        },
+        "identity": {
+            "nativeThreadIds": "strong",
+            "nativeTurnIds": "weak",
+            "nativeItemIds": "weak",
+            "nativeRequestIds": "weak"
+        },
+        "runtimePolicy": {
+            "enforcement": "client-boundary"
+        }
+    })
 }
 
 fn opencode_capabilities_json() -> Value {

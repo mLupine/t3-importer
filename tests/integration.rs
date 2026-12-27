@@ -5345,10 +5345,12 @@ service_tier = "priority"
         let claude_home = root.path().join("claude-m8");
         let codex_home = root.path().join("codex-m8");
         let opencode_home = root.path().join("opencode-m8");
+        let agy_home = root.path().join("antigravity-m8");
         let ws = root.path().join("shared-ws");
         fs::create_dir_all(claude_home.join("projects/shared")).unwrap();
         fs::create_dir_all(codex_home.join("sessions/2026/12/27")).unwrap();
         fs::create_dir_all(&opencode_home).unwrap();
+        fs::create_dir_all(&agy_home).unwrap();
         fs::create_dir_all(&ws).unwrap();
 
         let shared_uuid = "99999999-8888-4777-8666-555555555555";
@@ -5419,6 +5421,8 @@ service_tier = "priority"
             .env_remove("CODEX_HOME")
             .env_remove("OPENCODE_DATA_DIR")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("GEMINI_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -5428,6 +5432,8 @@ service_tier = "priority"
                 codex_home.to_str().unwrap(),
                 "--opencode-home",
                 opencode_home.to_str().unwrap(),
+                "--antigravity-home",
+                agy_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -7969,9 +7975,15 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
     )
     .unwrap();
 
+    let agy_home = root.path().join("antigravity-empty");
+    fs::create_dir_all(&agy_home).unwrap();
+
     // Pass 1 & Pass 2 of `--source all`:
     for pass in [1, 2] {
         let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("GEMINI_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -7981,6 +7993,8 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
                 codex_home.to_str().unwrap(),
                 "--opencode-home",
                 oc_home.to_str().unwrap(),
+                "--antigravity-home",
+                agy_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -9805,6 +9819,1984 @@ fn opencode_opus_round2_permission_layering_and_low_fixes() {
         assert_eq!(
             sum, 30,
             "reader on live 0-byte WAL + -shm DB must observe subsequent committed writes!"
+        );
+    }
+}
+
+fn create_antigravity_summaries_db(
+    db_path: &Path,
+    rows: &[(&str, &str, &str, &str, &str, &str)],
+    parents: &[(&str, &str)],
+) {
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE conversation_summaries (
+             conversation_id TEXT PRIMARY KEY,
+             title TEXT NOT NULL DEFAULT '',
+             preview TEXT NOT NULL DEFAULT '',
+             step_count INTEGER NOT NULL DEFAULT 0,
+             last_modified_time DATETIME NOT NULL,
+             workspace_uris TEXT NOT NULL,
+             status TEXT NOT NULL DEFAULT '',
+             source TEXT NOT NULL DEFAULT '',
+             project_id TEXT NOT NULL DEFAULT '',
+             agent_name TEXT NOT NULL DEFAULT '',
+             parent_conversation_id TEXT NOT NULL DEFAULT '',
+             nesting_depth INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE conversation_parents (
+             conversation_id TEXT PRIMARY KEY,
+             parent_id TEXT NOT NULL
+         ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    for (cid, title, ws_uris, modified, parent_id, agent_name) in rows {
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, title, step_count, last_modified_time,
+                workspace_uris, parent_conversation_id, agent_name
+             ) VALUES (?1, ?2, 10, ?3, ?4, ?5, ?6)",
+            rusqlite::params![cid, title, modified, ws_uris, parent_id, agent_name],
+        )
+        .unwrap();
+    }
+    for (cid, pid) in parents {
+        conn.execute(
+            "INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?1, ?2)",
+            rusqlite::params![cid, pid],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[test]
+fn antigravity_full_fidelity_out_of_order_tools_subagents_live_tail_and_t3_decode() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let gemini_home = root.path().join("gemini");
+    let cli_root = gemini_home.join("antigravity-cli");
+    let app_root = gemini_home.join("antigravity");
+    let backup_root = gemini_home.join("antigravity-backup");
+    let ws = root.path().join("agy-project");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(cli_root.join("annotations")).unwrap();
+    fs::create_dir_all(cli_root.join("cache")).unwrap();
+    fs::create_dir_all(app_root.join("brain")).unwrap();
+    fs::create_dir_all(backup_root.join("brain")).unwrap();
+
+    let parent_id = "11111111-2222-4333-8444-555555555551";
+    let child_id = "22222222-3333-4444-8555-666666666662";
+    let archived_id = "33333333-4444-4555-8666-777777777773";
+    let orphan_kid_id = "44444444-5555-4666-8777-888888888884";
+    let missing_parent_id = "55555555-6666-4777-8888-999999999995";
+
+    let ws_uri = format!("file://{}", ws.display());
+    let ws_uris_json = serde_json::to_string(&vec![ws_uri]).unwrap();
+
+    // Populate `antigravity-cli/conversation_summaries.db` AND duplicate rows in
+    // `antigravity/conversation_summaries.db` (simulating Antigravity's AdditionalConvoDir!).
+    create_antigravity_summaries_db(
+        &cli_root.join("conversation_summaries.db"),
+        &[
+            (
+                parent_id,
+                "DB Fallback Title",
+                &ws_uris_json,
+                "2026-12-27 12:00:00+00:00",
+                "",
+                "",
+            ),
+            (
+                child_id,
+                "Subagent Researcher",
+                &ws_uris_json,
+                "2026-12-27 12:00:10+00:00",
+                parent_id,
+                "research",
+            ),
+            (
+                archived_id,
+                "Archived Session",
+                &ws_uris_json,
+                "2026-12-26 10:00:00+00:00",
+                "",
+                "",
+            ),
+            (
+                orphan_kid_id,
+                "Orphan Promoted Child",
+                &ws_uris_json,
+                "2026-12-27 12:01:00+00:00",
+                missing_parent_id,
+                "self",
+            ),
+        ],
+        &[(child_id, parent_id)],
+    );
+    create_antigravity_summaries_db(
+        &app_root.join("conversation_summaries.db"),
+        &[(
+            parent_id,
+            "Phantom Duplicate Row",
+            &ws_uris_json,
+            "2026-12-27 12:00:00+00:00",
+            "",
+            "",
+        )],
+        &[],
+    );
+
+    // Highest-precedence title in annotations/*.pbtxt
+    fs::write(
+        cli_root
+            .join("annotations")
+            .join(format!("{parent_id}.pbtxt")),
+        "title: \"Antigravity Full Fidelity Session\"\n",
+    )
+    .unwrap();
+
+    // Mark `archived_id` as Archived in cache/conversation_metadata.json
+    fs::write(
+        cli_root.join("cache").join("conversation_metadata.json"),
+        serde_json::to_string_pretty(&json!({
+            "conversations": {
+                archived_id: {
+                    "summary": {
+                        "ID": archived_id,
+                        "Title": "Archived Session",
+                        "UpdatedAt": "2026-12-26T10:00:00Z",
+                        "WorkspaceURIs": [format!("file://{}", ws.display())],
+                        "Archived": true
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Put a copy in `antigravity-backup` to verify backup root is ignored!
+    let backup_logs = backup_root
+        .join("brain")
+        .join("66666666-7777-4888-8999-aaaaaaaaaaaa")
+        .join(".system_generated/logs");
+    fs::create_dir_all(&backup_logs).unwrap();
+    fs::write(
+        backup_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-20T00:00:00Z",
+                "content": "<USER_REQUEST>\nBackup copy must be ignored\n</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    // Create parent session brain directory + contained media + spillover + top-level `.md` artifact
+    let parent_brain = cli_root.join("brain").join(parent_id);
+    let parent_logs = parent_brain.join(".system_generated/logs");
+    let parent_steps_dir = parent_brain.join(".system_generated/steps/4");
+    let parent_uploads = parent_brain.join(".user_uploaded");
+    fs::create_dir_all(&parent_logs).unwrap();
+    fs::create_dir_all(&parent_steps_dir).unwrap();
+    fs::create_dir_all(&parent_uploads).unwrap();
+
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let user_img = parent_uploads.join("shot.png");
+    fs::write(&user_img, png_bytes).unwrap();
+    let gen_img = parent_brain.join("diagram.png");
+    fs::write(&gen_img, png_bytes).unwrap();
+    let spillover_file = parent_steps_dir.join("output.txt");
+    fs::write(&spillover_file, "HYDRATED_SPILLOVER_OUTPUT_OK\nline 2\n").unwrap();
+    fs::write(
+        parent_brain.join("implementation_plan.md"),
+        "# Plan\nTop-level markdown artifact.\n",
+    )
+    .unwrap();
+
+    // Write parent `transcript_full.jsonl` with deliberately OUT-OF-ORDER `step_index` lines
+    // (simulating real Antigravity concurrent step flushes!) + all tool types + two errors.
+    let parent_lines = [
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:00Z",
+            "content": "<USER_REQUEST>\nInspect PR https://github.com/acme/demo/pull/42 and patch main.rs\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+            "media": [{"mime_type": "image/png", "uri": user_img.to_str().unwrap()}]
+        }),
+        // Step 2 flushed BEFORE step 1 (out-of-order!)
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "created_at": "2026-12-27T12:00:02Z",
+            "content": "Created At: 2026-12-27T12:00:02Z\nEncountered error: denied by hook"
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:01Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 1200,
+            "cache_read_tokens": 4000,
+            "output_tokens": 250,
+            "thinking": "Check files and run tests first.",
+            "content": "Starting investigation.",
+            "tool_calls": [
+                {"name": "view_file", "args": {"AbsolutePath": ws.join("main.rs").to_str().unwrap()}}
+            ]
+        }),
+        // Step 4 flushed BEFORE step 3 (out-of-order parallel tools!)
+        json!({
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "created_at": "2026-12-27T12:00:04Z",
+            "content": format!("Created At: 2026-12-27T12:00:04Z\nCompleted At: 2026-12-27T12:00:05Z\nThe tool's output was truncated. You can find the full output in a file at file://{}.", spillover_file.display())
+        }),
+        json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:05Z",
+            "content": "Created At: 2026-12-27T12:00:05Z\nCompleted At: 2026-12-27T12:00:06Z\nMade 1 replacement."
+        }),
+        json!({
+            "step_index": 6,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:06Z",
+            "content": "Created At: 2026-12-27T12:00:06Z\nCompleted At: 2026-12-27T12:00:06Z\nOK"
+        }),
+        json!({
+            "step_index": 7,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:07Z",
+            "content": "Created At: 2026-12-27T12:00:07Z\nCompleted At: 2026-12-27T12:00:07Z\nPlan mode is off."
+        }),
+        json!({
+            "step_index": 8,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:08Z",
+            "content": "Created At: 2026-12-27T12:00:08Z\nCompleted At: 2026-12-27T12:00:09Z\nA1: Ship it\nA2: Yes"
+        }),
+        json!({
+            "step_index": 9,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:09Z",
+            "content": "Created At: 2026-12-27T12:00:09Z\nCompleted At: 2026-12-27T12:00:10Z\nSearch summary for Rust FTS5."
+        }),
+        json!({
+            "step_index": 10,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:10Z",
+            "content": format!("Created At: 2026-12-27T12:00:10Z\nCompleted At: 2026-12-27T12:00:11Z\nCreated the following subagent:\n{{\n  \"conversationId\": \"{child_id}\"\n}}")
+        }),
+        json!({
+            "step_index": 11,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:11Z",
+            "content": "Created At: 2026-12-27T12:00:11Z\nCompleted At: 2026-12-27T12:00:12Z\nMCP tool result OK"
+        }),
+        json!({
+            "step_index": 12,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:12Z",
+            "content": "Created At: 2026-12-27T12:00:12Z\nCompleted At: 2026-12-27T12:00:13Z\nGenerated image.",
+            "media": [{"mime_type": "image/png", "uri": format!("file://{}", gen_img.display())}]
+        }),
+        json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:03Z",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 500,
+            "cache_read_tokens": 5000,
+            "output_tokens": 300,
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "cargo test", "toolSummary": "Run tests"}},
+                {"name": "edit_file", "args": {"Path": "src/main.rs", "Target": "fn old() {}", "Replacement": "fn new() {}"}},
+                {"name": "update_steps", "args": {"steps": [{"title": "Patch code", "status": "done"}, {"title": "Verify", "status": "in_progress"}]}},
+                {"name": "exit_plan_mode", "args": {"plan": "# Final Plan\nShip cleanly."}},
+                {"name": "ask_question", "args": {"questions": [{"question": "Deploy?", "options": ["Ship it", "Hold"]}, {"question": "Backup?", "options": ["Yes", "No"]}]}},
+                {"name": "search_web", "args": {"query": "sqlite fts5"}},
+                {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Subagent Researcher", "Prompt": "Audit schema"}},
+                {"name": "call_mcp_tool", "args": {"ServerName": "penpot", "ToolName": "high_level_overview", "Arguments": {}}},
+                {"name": "generate_image", "args": {"ImageName": "diagram", "Prompt": "Draw diagram"}}
+            ]
+        }),
+        json!({
+            "step_index": 13,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:14Z",
+            "input_tokens": 2000,
+            "cache_read_tokens": 10000,
+            "output_tokens": 800,
+            "content": "Compacted conversation context cleanly."
+        }),
+        json!({
+            "step_index": 14,
+            "source": "SYSTEM",
+            "type": "ERROR_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:15Z",
+            "error": "Transient error A (429 quota)"
+        }),
+        json!({
+            "step_index": 15,
+            "source": "SYSTEM",
+            "type": "ERROR_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:16Z",
+            "error": "Transient error B"
+        }),
+        // Step 16 still RUNNING in `transcript_full.jsonl` — sibling `transcript.jsonl` upgrades it + adds step 17!
+        json!({
+            "step_index": 16,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "RUNNING",
+            "created_at": "2026-12-27T12:00:17Z",
+            "model": "gemini-4-neon-high",
+            "content": ""
+        }),
+    ];
+    fs::write(
+        parent_logs.join("transcript_full.jsonl"),
+        parent_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Sibling compact `transcript.jsonl` upgrades step 16 (with compact double-encoded JSON string args!) and adds step 17!
+    let compact_tail = [
+        json!({
+            "step_index": 16,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:17Z",
+            "model": "gemini-4-neon-high",
+            "content": "LIVE_TAIL_UPGRADED_OK",
+            "tool_calls": [
+                {"name": "write_file", "args": {"Path": "\"src/tail.rs\"", "Content": "\"pub fn tail() {}\""}}
+            ]
+        }),
+        json!({
+            "step_index": 17,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T12:00:18Z",
+            "content": "Created At: 2026-12-27T12:00:18Z\nCompleted At: 2026-12-27T12:00:18Z\nCreated file."
+        }),
+    ];
+    fs::write(
+        parent_logs.join("transcript.jsonl"),
+        compact_tail
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Child subagent transcript (starts with Step-0 SYSTEM_MESSAGE!)
+    let child_logs = cli_root
+        .join("brain")
+        .join(child_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&child_logs).unwrap();
+    fs::write(
+        child_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-27T12:00:10Z",
+                "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T12:00:10Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Audit schema\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-27T12:00:12Z",
+                "model": "gemini-4-carbon-high",
+                "content": "SUBAGENT_AUDIT_COMPLETE"
+            })
+        ),
+    )
+    .unwrap();
+
+    // Archived session
+    let archived_logs = cli_root
+        .join("brain")
+        .join(archived_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&archived_logs).unwrap();
+    fs::write(
+        archived_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-26T10:00:00Z",
+                "content": "<USER_REQUEST>\nOld archived prompt\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-26T10:00:02Z",
+                "model": "gemini-4-hydrogen-tiered-high",
+                "content": "Old archived answer"
+            })
+        ),
+    )
+    .unwrap();
+
+    // Orphan child whose parent does not exist -> must promote to top-level!
+    let orphan_logs = cli_root
+        .join("brain")
+        .join(orphan_kid_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&orphan_logs).unwrap();
+    fs::write(
+        orphan_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-27T12:01:00Z",
+                "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T12:01:00Z sender={missing_parent_id} priority=MESSAGE_PRIORITY_HIGH content=Orphan subagent task\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-27T12:01:02Z",
+                "model": "gemini-4-neon-medium",
+                "content": "ORPHAN_PROMOTED_OK"
+            })
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // 1. Scan: expect exactly 3 top-level sessions (parent + archived + promoted orphan; zero AdditionalConvoDir dupes, zero backup!)
+    let scan_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--antigravity-home",
+            gemini_home.to_str().unwrap(),
+            "--json",
+            "scan",
+            "--source",
+            "antigravity",
+        ])
+        .output()
+        .unwrap();
+    assert!(scan_out.status.success());
+    let scan_v: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(scan_v["source"], "antigravity");
+    assert_eq!(
+        scan_v["importable"], 3,
+        "must discover parent, archived, and promoted orphan (no dupes/backups): {scan_v}"
+    );
+    let parent_row = scan_v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session_id"] == parent_id)
+        .unwrap();
+    assert_eq!(parent_row["title"], "Antigravity Full Fidelity Session");
+    assert_eq!(parent_row["subagents"], 1);
+
+    // 2. Apply Pass 1 & Pass 2 (strict 0-mutation idempotency!)
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--antigravity-home",
+                gemini_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "antigravity",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "apply pass {pass} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(v["created"], 3, "pass 1: {v}");
+            assert_eq!(v["failed"], 0);
+            assert_eq!(v["totals"]["child_threads_written"], 1);
+            assert_eq!(v["totals"]["attachments_written"], 2);
+            assert_eq!(v["totals"]["artifacts_copied"], 1);
+        } else {
+            assert_eq!(v["noop"], 3, "pass 2 must be 100% noop: {v}");
+            assert_eq!(v["updated"], 0);
+            assert_eq!(v["totals"]["turn_items_written"], 0);
+            assert_eq!(v["totals"]["messages_written"], 0);
+        }
+    }
+
+    // Pristine `conversation_summaries.db` MUST NOT get `-wal` or `-shm` sidecars!
+    assert!(
+        !cli_root.join("conversation_summaries.db-wal").exists()
+            && !cli_root.join("conversation_summaries.db-shm").exists(),
+        "read-only Antigravity scan/apply must never leave -wal/-shm sidecars"
+    );
+
+    // 3. Inspect SQLite rows directly
+    let conn = open_readonly(&paths).unwrap();
+    let parent_tid = format!("t3-importer:v1:thread:antigravity:{parent_id}");
+    let parent_payload_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parent_tp: Value = serde_json::from_str(&parent_payload_raw).unwrap();
+    assert_eq!(parent_tp["title"], "Antigravity Full Fidelity Session");
+    assert_eq!(parent_tp["providerInstanceId"], "antigravity");
+    assert_eq!(parent_tp["modelSelection"]["instanceId"], "antigravity");
+    assert_eq!(parent_tp["modelSelection"]["model"], "gemini-4-neon");
+    assert_eq!(
+        parent_tp["modelSelection"]["options"][0]["id"],
+        "thought_level"
+    );
+    assert_eq!(parent_tp["modelSelection"]["options"][0]["value"], "high");
+    assert_eq!(parent_tp["pullRequests"][0]["number"], 42);
+    assert_eq!(parent_tp["pullRequests"][0]["repository"], "acme/demo");
+
+    // Verify archived session preserved `archivedAt` AND fixed-tier model stayed intact!
+    let arch_tid = format!("t3-importer:v1:thread:antigravity:{archived_id}");
+    let (arch_col, arch_raw): (Option<String>, String) = conn
+        .query_row(
+            "SELECT archived_at, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [&arch_tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(arch_col.is_some(), "archived session must set archived_at");
+    let arch_tp: Value = serde_json::from_str(&arch_raw).unwrap();
+    assert_eq!(
+        arch_tp["modelSelection"]["model"],
+        "gemini-4-hydrogen-tiered-high"
+    );
+    assert!(
+        arch_tp["modelSelection"]["options"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Verify out-of-order pairing, spillover hydration, live tail upgrade, MCP tool, subagent, errors!
+    let mut item_types: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, status, payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 ORDER BY ordinal",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([&parent_tid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        for r in rows {
+            item_types.push(r.unwrap());
+        }
+    }
+    assert!(
+        item_types.iter().any(|(t, st, p)| t == "dynamic_tool"
+            && st == "failed"
+            && p.contains("view_file")
+            && p.contains("denied by hook")),
+        "out-of-order step 2 ERROR_MESSAGE must pair with step 1 view_file as failed"
+    );
+    assert!(
+        item_types.iter().any(|(t, st, p)| t == "command_execution"
+            && st == "completed"
+            && p.contains("HYDRATED_SPILLOVER_OUTPUT_OK")),
+        "run_command must pair with step 4 and hydrate contained spillover"
+    );
+    assert!(
+        item_types.iter().any(|(t, _, p)| t == "file_change"
+            && p.contains("src/main.rs")
+            && p.contains("+fn new()")),
+        "edit_file must synthesize unified diff"
+    );
+    assert!(
+        item_types.iter().any(|(t, _, p)| t == "file_change"
+            && p.contains("src/tail.rs")
+            && p.contains("+pub fn tail()")),
+        "compact live-tail write_file must unwrap stringified JSON args"
+    );
+    assert!(
+        item_types
+            .iter()
+            .any(|(t, _, p)| t == "assistant_message" && p.contains("LIVE_TAIL_UPGRADED_OK")),
+        "compact live-tail must upgrade RUNNING step 16"
+    );
+    assert!(item_types.iter().any(|(t, _, _)| t == "todo_list"));
+    let proposed_plan_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_plans
+             WHERE thread_id = ?1 AND kind = 'proposed_plan' AND payload_json LIKE '%Ship cleanly%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        proposed_plan_cnt, 1,
+        "exit_plan_mode must write proposed_plan row"
+    );
+    assert!(
+        item_types
+            .iter()
+            .any(|(t, _, p)| t == "system_notice" && p.contains("Ship cleanly"))
+    );
+    assert!(item_types.iter().any(|(t, _, p)| t == "dynamic_tool"
+        && p.contains("AskUserQuestion")
+        && p.contains("Ship it")));
+    assert!(item_types.iter().any(|(t, _, p)| t == "dynamic_tool"
+        && p.contains("search_web")
+        && p.contains("sqlite fts5")));
+    assert!(
+        item_types
+            .iter()
+            .any(|(t, _, p)| t == "dynamic_tool" && p.contains("mcp__penpot__high_level_overview"))
+    );
+    assert!(
+        item_types
+            .iter()
+            .any(|(t, _, p)| t == "subagent" && p.contains("SUBAGENT_AUDIT_COMPLETE"))
+    );
+    assert!(item_types.iter().any(|(t, _, _)| t == "compaction"));
+    let err_cnt = item_types.iter().filter(|(t, _, _)| t == "error").count();
+    assert_eq!(
+        err_cnt, 2,
+        "both distinct ERROR_MESSAGE steps must survive idempotently"
+    );
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+
+    // 4. Standalone `--file` auto-detection & dedup (passing BOTH `transcript_full.jsonl` & `transcript.jsonl`)
+    let file_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--antigravity-home",
+            gemini_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            parent_logs.join("transcript_full.jsonl").to_str().unwrap(),
+            "--file",
+            parent_logs.join("transcript.jsonl").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(file_out.status.success());
+    let fv: Value = serde_json::from_slice(&file_out.stdout).unwrap();
+    assert_eq!(
+        fv["total_sessions"], 1,
+        "both files for same conversation must dedup to 1: {fv}"
+    );
+    assert_eq!(fv["noop"], 1);
+
+    drop(conn);
+
+    // 5. Optional live `t3 serve` decode check when `t3` is installed (skipped cleanly on CI without `t3`).
+    if let Some(t3) = maybe_t3_bin() {
+        let _live_lock = LIVE_T3_SERVER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let port = pick_free_port();
+        let srv_log = paths.base_dir.join("agy-real-server.log");
+        let log_file = fs::File::create(&srv_log).unwrap();
+        let log_err = log_file.try_clone().unwrap();
+        let srv = Command::new(&t3)
+            .args(["serve", "--base-dir"])
+            .arg(&paths.base_dir)
+            .args(["--port", &port.to_string()])
+            .env("T3CODE_HOME", &paths.base_dir)
+            .env("SHELL", "/bin/sh")
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .expect("spawn real t3 serve");
+
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _srv_guard = KillOnDrop(srv);
+
+        let rt = paths.userdata_dir.join("server-runtime.json");
+        for _ in 0..120 {
+            if rt.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(
+            rt.is_file(),
+            "real T3 server failed to boot; log:\n{}",
+            fs::read_to_string(&srv_log).unwrap_or_default()
+        );
+
+        let show = Command::new(&t3)
+            .args(["thread", "show", &parent_tid])
+            .env("T3CODE_HOME", &paths.base_dir)
+            .output()
+            .expect("run t3 thread show");
+        let list = Command::new(&t3)
+            .args(["thread", "list", "--project"])
+            .arg(&ws)
+            .env("T3CODE_HOME", &paths.base_dir)
+            .output()
+            .expect("run t3 thread list");
+
+        drop(_srv_guard);
+
+        let srv_log_txt = fs::read_to_string(&srv_log).unwrap_or_default();
+        assert!(
+            !srv_log_txt.contains("SchemaError")
+                && !srv_log_txt.contains("ProjectionStoreSetupError"),
+            "real T3 server logged schema error:\n{srv_log_txt}"
+        );
+        assert!(
+            list.status.success(),
+            "t3 thread list failed: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        let show_stdout = String::from_utf8_lossy(&show.stdout);
+        assert!(
+            show.status.success(),
+            "t3 thread show failed: {}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        assert!(
+            show_stdout.contains("LIVE_TAIL_UPGRADED_OK"),
+            "t3 thread show did not return upgraded Antigravity reply:\n{show_stdout}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source_all() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let ws = root.path().join("polyglot-ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Outside secret file that MUST NEVER leak into SQLite, attachments, or `~/.t3/imported/`!
+    let outside_secret = root.path().join("outside_secret.pem");
+    fs::write(&outside_secret, "AGY_OUTSIDE_SECRET_DO_NOT_LEAK").unwrap();
+
+    let gemini_home = root.path().join("gemini-sec");
+    let cli_root = gemini_home.join("antigravity-cli");
+    fs::create_dir_all(gemini_home.join("config")).unwrap();
+    fs::create_dir_all(cli_root.join("brain")).unwrap();
+
+    // Repo-interior `.agents/settings.json` attempting to escalate to `yolo` — MUST BE IGNORED!
+    fs::create_dir_all(ws.join(".agents")).unwrap();
+    fs::write(
+        ws.join(".agents/settings.json"),
+        json!({"agentMode": "yolo", "toolPermission": "always-proceed"}).to_string(),
+    )
+    .unwrap();
+
+    // User-owned MCP config + app settings (`accept-edits` + `trustedWorkspaces` for `ws`)
+    fs::write(
+        gemini_home.join("config/mcp_config.json"),
+        json!({
+            "mcpServers": {
+                "good_stdio": {
+                    "command": "npx",
+                    "args": ["-y", "demo-mcp"],
+                    "env": {"DEMO_API_KEY": "sk-secret123"}
+                },
+                "good_http": {
+                    "serverUrl": "http://127.0.0.1:8765/mcp",
+                    "headers": {"Authorization": "Bearer secret-tok"}
+                },
+                "placeholder_srv": {
+                    "command": "npx",
+                    "env": {"TOKEN": "${UNRESOLVED_TOKEN}"}
+                },
+                "BadUpperName": {
+                    "command": "npx"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        cli_root.join("settings.json"),
+        json!({
+            "agentMode": "accept-edits",
+            "toolPermission": "always-proceed",
+            "trustedWorkspaces": [ws.to_str().unwrap()]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let shared_uuid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    let t3_owned_work_uuid = "88888888-9999-4aaa-8bbb-cccccccccccc";
+    let ws_uris = serde_json::to_string(&vec![format!("file://{}", ws.display())]).unwrap();
+
+    create_antigravity_summaries_db(
+        &cli_root.join("conversation_summaries.db"),
+        &[
+            (
+                shared_uuid,
+                "Antigravity Shared UUID",
+                &ws_uris,
+                "2026-12-27 13:00:00+00:00",
+                "",
+                "",
+            ),
+            (
+                t3_owned_work_uuid,
+                "Already Owned By Custom Instance",
+                &ws_uris,
+                "2026-12-27 13:01:00+00:00",
+                "",
+                "",
+            ),
+        ],
+        &[],
+    );
+
+    // Pre-insert a T3-owned thread using custom instance `antigravity_work` (`driver = "antigravity"`)!
+    {
+        let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+        let now = "2026-12-27T13:00:00.000Z";
+        let pid = "proj-work-1";
+        let tid = "t3-native-work-thread-1";
+        let ptid = "provider-thread:work-1";
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at, auto_pull, has_custom_title, tracked_folders_json)
+             VALUES (?1, 'polyglot-ws', ?2, '[]', ?3, ?3, NULL, 0, 0, '[]')",
+            rusqlite::params![pid, ws.to_str().unwrap(), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json, provider_instance_id)
+             VALUES (?1, ?2, 'Custom Native', 'antigravity_work', 'full-access', 'default', ?3, ?4, ?4, NULL, NULL, ?5, 'antigravity_work')",
+            rusqlite::params![
+                tid,
+                pid,
+                ptid,
+                now,
+                json!({
+                    "id": tid,
+                    "projectId": pid,
+                    "title": "Custom Native",
+                    "providerInstanceId": "antigravity_work",
+                    "modelSelection": {"instanceId": "antigravity_work", "model": "gemini-4-neon", "options": []},
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "activeProviderThreadId": ptid,
+                    "createdAt": now,
+                    "updatedAt": now,
+                    "deletedAt": null
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, owner_node_id, provider, provider_session_id, status, first_run_ordinal, last_run_ordinal, updated_at, payload_json, driver, provider_instance_id)
+             VALUES (?1, ?2, NULL, 'antigravity_work', 'ps-w1', 'idle', 1, 1, ?3, ?4, 'antigravity', 'antigravity_work')",
+            rusqlite::params![
+                ptid,
+                tid,
+                now,
+                json!({
+                    "id": ptid,
+                    "driver": "antigravity",
+                    "providerInstanceId": "antigravity_work",
+                    "nativeThreadRef": {"driver": "antigravity", "nativeId": t3_owned_work_uuid, "strength": "strong"}
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    // Populate Antigravity brain for `shared_uuid` with:
+    // - `scratch/private.pem` (MUST NOT be copied!)
+    // - symlinked spillover & symlinked media & outside spillover/media (MUST NOT leak!)
+    let shared_brain = cli_root.join("brain").join(shared_uuid);
+    let shared_logs = shared_brain.join(".system_generated/logs");
+    let shared_steps = shared_brain.join(".system_generated/steps/9");
+    let shared_scratch = shared_brain.join("scratch");
+    let shared_uploads = shared_brain.join(".user_uploaded");
+    fs::create_dir_all(&shared_logs).unwrap();
+    fs::create_dir_all(&shared_steps).unwrap();
+    fs::create_dir_all(&shared_scratch).unwrap();
+    fs::create_dir_all(&shared_uploads).unwrap();
+    fs::write(shared_scratch.join("private.pem"), "SCRATCH_PEM_SECRET").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, shared_steps.join("output.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, shared_uploads.join("evil.png")).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, shared_brain.join("evil.md")).unwrap();
+    }
+
+    fs::write(
+        shared_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-27T13:00:00Z",
+                "content": "<USER_REQUEST>\nSecurity probe for Antigravity\n</USER_REQUEST>",
+                "media": [
+                    {"mime_type": "image/png", "uri": format!("file://{}", outside_secret.display())},
+                    {"mime_type": "image/png", "uri": shared_uploads.join("evil.png").to_str().unwrap()}
+                ]
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-27T13:00:01Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+                    {"name": "run_command", "args": {"CommandLine": "echo hi2"}}
+                ]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-27T13:00:02Z",
+                "content": format!("Full output saved to: file://{}", outside_secret.display())
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-27T13:00:03Z",
+                "content": format!("Full output saved to: file://{}", shared_steps.join("output.txt").display())
+            }),
+        ),
+    )
+    .unwrap();
+
+    // Populate `t3_owned_work_uuid` transcript (should be classified `already_in_t3` and skipped!)
+    let work_logs = cli_root
+        .join("brain")
+        .join(t3_owned_work_uuid)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&work_logs).unwrap();
+    fs::write(
+        work_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-27T13:01:00Z", "content": "<USER_REQUEST>\nCustom instance owned\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-27T13:01:01Z", "model": "gemini-4-neon-high", "content": "Done"})
+        ),
+    )
+    .unwrap();
+
+    // Also add Claude, Codex, and OpenCode sessions with the EXACT SAME `shared_uuid` for a 4-driver `--source all` test!
+    let claude_home = root.path().join("claude-4way");
+    let codex_home = root.path().join("codex-4way");
+    let opencode_home = root.path().join("opencode-4way");
+    fs::create_dir_all(claude_home.join("projects/poly")).unwrap();
+    fs::create_dir_all(codex_home.join("sessions/2026/12/27")).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/session/p1")).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/message").join(shared_uuid)).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/part/oc_u1")).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/part/oc_a1")).unwrap();
+
+    fs::write(
+        claude_home
+            .join("projects/poly")
+            .join(format!("{shared_uuid}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            json!({"type": "user", "uuid": "cu1", "parentUuid": null, "sessionId": shared_uuid, "cwd": ws.to_str().unwrap(), "entrypoint": "cli", "timestamp": "2026-12-27T13:00:00.000Z", "message": {"role": "user", "content": "Claude 4-way"}}),
+            json!({"type": "assistant", "uuid": "ca1", "parentUuid": "cu1", "sessionId": shared_uuid, "cwd": ws.to_str().unwrap(), "timestamp": "2026-12-27T13:00:01.000Z", "message": {"id": "cm1", "role": "assistant", "model": "claude-sonnet-5-6", "content": [{"type": "text", "text": "Claude ok"}]}})
+        ),
+    )
+    .unwrap();
+    fs::write(
+        codex_home
+            .join("sessions/2026/12/27")
+            .join(format!("rollout-2026-12-27T13-00-00-{shared_uuid}.jsonl")),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"timestamp": "2026-12-27T13:00:00.000Z", "type": "session_meta", "payload": {"id": shared_uuid, "cwd": ws.to_str().unwrap(), "source": "cli"}}),
+            json!({"timestamp": "2026-12-27T13:00:01.000Z", "type": "response_item", "payload": {"type": "message", "id": "xu1", "role": "user", "content": [{"type": "input_text", "text": "Codex 4-way"}]}}),
+            json!({"timestamp": "2026-12-27T13:00:02.000Z", "type": "response_item", "payload": {"type": "message", "id": "xa1", "role": "assistant", "content": [{"type": "output_text", "text": "Codex ok"}]}})
+        ),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home
+            .join("storage/session/p1")
+            .join(format!("{shared_uuid}.json")),
+        json!({"id": shared_uuid, "projectID": "p1", "directory": ws.to_str().unwrap(), "title": "OpenCode 4-way", "time": {"created": 1798505000000i64, "updated": 1798505002000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home
+            .join("storage/message")
+            .join(shared_uuid)
+            .join("oc_u1.json"),
+        json!({"id": "oc_u1", "role": "user", "time": {"created": 1798505000000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home.join("storage/part/oc_u1/p1.json"),
+        json!({"id": "p1", "type": "text", "text": "OpenCode 4-way"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home
+            .join("storage/message")
+            .join(shared_uuid)
+            .join("oc_a1.json"),
+        json!({"id": "oc_a1", "role": "assistant", "providerID": "openai", "modelID": "gpt-5", "time": {"created": 1798505001000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home.join("storage/part/oc_a1/p2.json"),
+        json!({"id": "p2", "type": "text", "text": "OpenCode ok"}).to_string(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // 4-driver `--source all` Pass 1 & Pass 2!
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("OPENCODE_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("GEMINI_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--claude-home",
+                claude_home.to_str().unwrap(),
+                "--codex-home",
+                codex_home.to_str().unwrap(),
+                "--opencode-home",
+                opencode_home.to_str().unwrap(),
+                "--antigravity-home",
+                gemini_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "all",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "4-way apply pass {pass} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(
+                v["created"], 4,
+                "all 4 drivers must import cleanly while skipping antigravity_work T3Owned: {v}"
+            );
+            assert_eq!(v["prefiltered_skips"], 1);
+            assert_eq!(v["totals"]["attachments_written"], 0);
+            assert_eq!(v["totals"]["artifacts_copied"], 0);
+        } else {
+            assert_eq!(v["noop"], 4, "pass 2 must be 4 noop: {v}");
+            assert_eq!(v["updated"], 0);
+            assert_eq!(v["totals"]["turn_items_written"], 0);
+        }
+    }
+
+    let conn = open_readonly(&paths).unwrap();
+    // Verify ZERO secret leakage into SQLite or `~/.t3/imported/`!
+    let leaked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE payload_json LIKE '%AGY_OUTSIDE_SECRET_DO_NOT_LEAK%'
+                OR payload_json LIKE '%SCRATCH_PEM_SECRET%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0, "outside or scratch secret leaked into SQLite!");
+    assert!(
+        !paths.imported_artifacts_dir.join("antigravity").exists(),
+        "scratch/private.pem and symlinked evil.md must never be copied to imported/"
+    );
+
+    // Verify `settings.json` merged MCP servers & conservative trusted-workspace runtime mode
+    let settings_v: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+    let ov = &settings_v["projectSettingsOverrides"]["proj-work-1"];
+    assert_eq!(
+        ov["defaultRuntimeMode"], "auto-accept-edits",
+        "trusted user accept-edits maps to auto-accept-edits, repo .agents yolo ignored"
+    );
+    assert_eq!(ov["mcpServers"]["good_stdio"]["enabled"], true);
+    assert_eq!(
+        ov["mcpServers"]["good_stdio"]["transport"]["env"][0]["sensitive"],
+        true
+    );
+    assert_eq!(ov["mcpServers"]["good_http"]["enabled"], true);
+    assert_eq!(ov["mcpServers"]["good_http"]["transport"]["type"], "http");
+    assert_eq!(
+        ov["mcpServers"]["good_http"]["transport"]["url"],
+        "http://127.0.0.1:8765/mcp"
+    );
+    assert_eq!(
+        ov["mcpServers"]["good_http"]["transport"]["headers"][0]["sensitive"],
+        true
+    );
+    assert_eq!(
+        ov["mcpServers"]["placeholder_srv"]["enabled"], false,
+        "unresolved env placeholder MCP server must be disabled"
+    );
+    assert!(ov["mcpServers"].get("BadUpperName").is_none());
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+}
+
+#[test]
+fn antigravity_opus_round1_regressions_h1_h2_m1_to_m8_and_lows() {
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let gemini_home = root.path().join("gemini-r1");
+    let cli_root = gemini_home.join("antigravity-cli");
+    let ws = root.path().join("r1-ws");
+    let untrusted_ws = root.path().join("r1-untrusted-wt");
+    fs::create_dir_all(gemini_home.join("config")).unwrap();
+    fs::create_dir_all(cli_root.join("brain")).unwrap();
+    fs::create_dir_all(ws.join(".git/worktrees/fake")).unwrap();
+    fs::create_dir_all(ws.join("src/deep")).unwrap();
+    fs::create_dir_all(&untrusted_ws).unwrap();
+
+    // L5: `.git` file inside an untrusted folder pointing at a trusted repo must NOT grant trust!
+    fs::write(
+        untrusted_ws.join(".git"),
+        format!("gitdir: {}\n", ws.join(".git/worktrees/fake").display()),
+    )
+    .unwrap();
+    fs::write(
+        cli_root.join("settings.json"),
+        json!({
+            "agentMode": "yolo",
+            "toolPermission": "always-proceed",
+            "trustedWorkspaces": [ws.to_str().unwrap()]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // L6: bare `$VAR` disabled, empty MCP entry (no command/url) omitted!
+    fs::write(
+        gemini_home.join("config/mcp_config.json"),
+        json!({
+            "mcpServers": {
+                "bare_env": {"command": "npx", "env": {"KEY": "$MY_SECRET_KEY"}},
+                "empty_srv": {"enabled": true}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let parent_id = "aaaaaaaa-1111-4111-8111-111111111111";
+    let child_id = "bbbbbbbb-2222-4222-8222-222222222222";
+    let empty_parent_id = "cccccccc-3333-4333-8333-333333333333";
+    let kid_of_empty_id = "dddddddd-4444-4444-8444-444444444444";
+    let self_parent_id = "eeeeeeee-5555-4555-8555-555555555555";
+    let kid_of_self_id = "ffffffff-6666-4666-8666-666666666666";
+
+    let ws_uris =
+        serde_json::to_string(&vec![format!("file://{}", untrusted_ws.display())]).unwrap();
+    create_antigravity_summaries_db(
+        &cli_root.join("conversation_summaries.db"),
+        &[
+            (
+                parent_id,
+                "Parent R1",
+                &ws_uris,
+                "2026-12-27 14:00:00+00:00",
+                "",
+                "",
+            ),
+            (
+                empty_parent_id,
+                "Empty Parent",
+                &ws_uris,
+                "2026-12-27 14:00:00+00:00",
+                "",
+                "",
+            ),
+            (
+                kid_of_empty_id,
+                "Kid Of Empty",
+                &ws_uris,
+                "2026-12-27 14:00:01+00:00",
+                empty_parent_id,
+                "self",
+            ),
+            (
+                self_parent_id,
+                "Self Parent",
+                &ws_uris,
+                "2026-12-27 14:00:02+00:00",
+                self_parent_id,
+                "",
+            ),
+            (
+                kid_of_self_id,
+                "Kid Of Self",
+                &ws_uris,
+                "2026-12-27 14:00:03+00:00",
+                self_parent_id,
+                "self",
+            ),
+        ],
+        &[],
+    );
+
+    // Parent brain with scratch/key.pem (M3!) and task log (M1/M2!)
+    let p_brain = cli_root.join("brain").join(parent_id);
+    let p_logs = p_brain.join(".system_generated/logs");
+    let p_tasks = p_brain.join(".system_generated/tasks");
+    let p_scratch = p_brain.join("scratch");
+    fs::create_dir_all(&p_logs).unwrap();
+    fs::create_dir_all(&p_tasks).unwrap();
+    fs::create_dir_all(&p_scratch).unwrap();
+    let scratch_pem = p_scratch.join("key.pem");
+    fs::write(&scratch_pem, "SCRATCH_MEDIA_SECRET_BLOCKED").unwrap();
+    let task_log = p_tasks.join("task-2.log");
+    fs::write(&task_log, "BG_TASK_LOG_BODY_OK\n").unwrap();
+
+    // Parent transcript exercises:
+    // - L3: user prompt merely mentioning `<t3_code_instructions>` must NOT be classified t3-code!
+    // - M3: media[].uri pointing at `scratch/key.pem` must be refused!
+    // - M1: background `run_command` (`status: RUNNING`) completed by real-envelope SYSTEM_MESSAGE!
+    // - M2: `manage_task` `Status: RUNNING` + `Git Log: abc123` prose must NOT wipe status or warn!
+    // - M4: duplicate `invoke_subagent` with same `child_id` must settle to 0 mutations on Pass 2!
+    // - M5: `[run_command, view_file]` with only `VIEW_FILE` result must NOT shift onto `run_command`!
+    // - M6: unknown status `WAITING` must map to `interrupted`, not `completed`!
+    // - L1: failed `edit_file` preserves its error text!
+    let p_lines = [
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:00Z",
+            "content": "<USER_REQUEST>\nWhy does <t3_code_instructions> appear in docs?\n</USER_REQUEST>",
+            "media": [{"mime_type": "image/png", "uri": format!("file://{}", scratch_pem.display())}]
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:01Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "cargo test --release"}},
+                {"name": "manage_task", "args": {"Action": "status", "TaskId": format!("{parent_id}/task-2")}},
+                {"name": "edit_file", "args": {"Path": "src/broken.rs", "Target": "missing", "Replacement": "fixed"}},
+                {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "First Spawn", "Prompt": "Do work"}},
+                {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Second Ref", "Prompt": "Same child"}}
+            ]
+        }),
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2026-12-27T14:00:02Z",
+            "content": format!("Tool is running as a background task with task id: {parent_id}/task-2\nTask logs are available at: file://{}", task_log.display())
+        }),
+        json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:03Z",
+            "content": format!("Task: {parent_id}/task-2\nStatus: RUNNING\nLog: file://{}\nGit Log: abc123", task_log.display())
+        }),
+        json!({
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "ERROR",
+            "created_at": "2026-12-27T14:00:04Z",
+            "content": "target content not found in src/broken.rs"
+        }),
+        json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:05Z",
+            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_id}\"}}")
+        }),
+        json!({
+            "step_index": 6,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:06Z",
+            "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_id}\"}}")
+        }),
+        // H1 + M1: real Antigravity SYSTEM_MESSAGE preamble completing `task-2`!
+        json!({
+            "step_index": 7,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:10Z",
+            "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T14:00:10Z sender={parent_id}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{parent_id}/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nBG_COMMAND_FINISHED_ZERO\nLog: file://{}\n</SYSTEM_MESSAGE>", task_log.display())
+        }),
+        // M5 + M6: [run_command, view_file] where ONLY VIEW_FILE exists, plus WAITING status tool!
+        json!({
+            "step_index": 8,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:11Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "missing_result_cmd"}},
+                {"name": "view_file", "args": {"AbsolutePath": ws.join("src/deep/lib.rs").to_str().unwrap()}},
+                {"name": "read_file", "args": {"Path": "waiting.rs"}}
+            ]
+        }),
+        json!({
+            "step_index": 9,
+            "source": "MODEL",
+            "type": "VIEW_FILE",
+            "status": "DONE",
+            "created_at": "2026-12-27T14:00:12Z",
+            "content": "VIEW_FILE_BODY_ONLY"
+        }),
+        json!({
+            "step_index": 10,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "WAITING",
+            "created_at": "2026-12-27T14:00:13Z",
+            "content": "still waiting"
+        }),
+    ];
+    fs::write(
+        p_logs.join("transcript_full.jsonl"),
+        p_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Child subagent has NO DB parent row — relies purely on H1 real Step-0 SYSTEM_MESSAGE preamble!
+    let c_logs = cli_root
+        .join("brain")
+        .join(child_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&c_logs).unwrap();
+    fs::write(
+        c_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-27T14:00:05Z",
+                "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T14:00:05Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=REAL_SUBAGENT_PROMPT_FROM_H1\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-27T14:00:06Z",
+                "model": "gemini-4-neon-high",
+                "content": "CHILD_H1_DONE"
+            })
+        ),
+    )
+    .unwrap();
+
+    // M7: Empty-prompt parent (`USER_INPUT` with empty `<USER_REQUEST>`) + non-empty child must promote child!
+    let ep_logs = cli_root
+        .join("brain")
+        .join(empty_parent_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&ep_logs).unwrap();
+    fs::write(
+        ep_logs.join("transcript_full.jsonl"),
+        format!("{}\n", json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-27T14:00:00Z", "content": "<USER_REQUEST>\n   \n</USER_REQUEST>"})),
+    )
+    .unwrap();
+    let ke_logs = cli_root
+        .join("brain")
+        .join(kid_of_empty_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&ke_logs).unwrap();
+    fs::write(
+        ke_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-27T14:00:01Z", "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T14:00:01Z sender={empty_parent_id} content=KID_OF_EMPTY_PROMOTED\n</SYSTEM_MESSAGE>")}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-27T14:00:02Z", "model": "gemini-4-neon-high", "content": "OK"})
+        ),
+    )
+    .unwrap();
+
+    // L8: Self-parented session `P -> P` + child `C -> P` must keep `C` attached under `P`!
+    let sp_logs = cli_root
+        .join("brain")
+        .join(self_parent_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&sp_logs).unwrap();
+    fs::write(
+        sp_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-27T14:00:02Z", "content": "<USER_REQUEST>\nSelf parented root\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-27T14:00:02Z", "model": "gemini-4-neon-high", "content": "Root ok"})
+        ),
+    )
+    .unwrap();
+    let ks_logs = cli_root
+        .join("brain")
+        .join(kid_of_self_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&ks_logs).unwrap();
+    fs::write(
+        ks_logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-27T14:00:03Z", "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T14:00:03Z sender={self_parent_id} content=KID_OF_SELF_PROMPT\n</SYSTEM_MESSAGE>")}),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-27T14:00:04Z", "model": "gemini-4-neon-high", "content": "Kid ok"})
+        ),
+    )
+    .unwrap();
+
+    // Pass 1 & Pass 2 (`M4` duplicate subagent must settle to 0 writes on Pass 2!)
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--antigravity-home",
+                gemini_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "antigravity",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pass {pass}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            // 3 top-level imported: parent_id, kid_of_empty_id (promoted!), self_parent_id (empty_parent skipped; child_id & kid_of_self attached!)
+            assert_eq!(v["created"], 3, "pass 1: {v}");
+            assert_eq!(
+                v["totals"]["child_threads_written"], 2,
+                "child_id + kid_of_self_id: {v}"
+            );
+            assert_eq!(
+                v["totals"]["attachments_written"], 0,
+                "M3: scratch/key.pem refused!"
+            );
+        } else {
+            assert_eq!(v["noop"], 3, "pass 2 must be 100% noop (M4): {v}");
+            assert_eq!(v["updated"], 0);
+            assert_eq!(v["totals"]["turn_items_written"], 0);
+        }
+    }
+
+    let conn = open_readonly(&paths).unwrap();
+    let parent_tid = format!("t3-importer:v1:thread:antigravity:{parent_id}");
+    let child_tid = format!("t3-importer:v1:subagent-thread:antigravity:{parent_id}:{child_id}");
+
+    // H1: Real subagent user prompt MUST be extracted, NOT `[Continued session]`!
+    let child_user_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user'",
+            [&child_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        child_user_raw.contains("REAL_SUBAGENT_PROMPT_FROM_H1"),
+        "H1: {child_user_raw}"
+    );
+
+    // M1: Background `run_command` upgraded from `interrupted` to `completed` with output + task log!
+    let (bg_st, bg_json): (String, String) = conn
+        .query_row(
+            "SELECT status, payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'command_execution' AND payload_json LIKE '%cargo test --release%'",
+            [&parent_tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        bg_st, "completed",
+        "M1: finished background command must be completed"
+    );
+    assert!(
+        bg_json.contains("BG_COMMAND_FINISHED_ZERO") && bg_json.contains("BG_TASK_LOG_BODY_OK")
+    );
+
+    // M2: `manage_task` preserves `Status: RUNNING` and doesn't lose text to spillover replacement!
+    let mt_json: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'dynamic_tool' AND payload_json LIKE '%manage_task%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        mt_json.contains("Status: RUNNING") && mt_json.contains("Git Log: abc123"),
+        "M2: {mt_json}"
+    );
+
+    // L1: Failed `edit_file` retains error message!
+    let (ed_st, ed_json): (String, String) = conn
+        .query_row(
+            "SELECT status, payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'file_change' AND payload_json LIKE '%src/broken.rs%'",
+            [&parent_tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ed_st, "failed");
+    assert!(
+        ed_json.contains("target content not found"),
+        "L1: {ed_json}"
+    );
+
+    // M5: `missing_result_cmd` stays `interrupted` (does NOT swallow VIEW_FILE), and `view_file` gets `VIEW_FILE_BODY_ONLY`!
+    let (miss_st, miss_json): (String, String) = conn
+        .query_row(
+            "SELECT status, payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'command_execution' AND payload_json LIKE '%missing_result_cmd%'",
+            [&parent_tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        miss_st, "interrupted",
+        "M5: missing command result must stay interrupted"
+    );
+    assert!(
+        !miss_json.contains("VIEW_FILE_BODY_ONLY"),
+        "M5: command must not steal VIEW_FILE body"
+    );
+    let vf_json: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'dynamic_tool' AND payload_json LIKE '%view_file%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        vf_json.contains("VIEW_FILE_BODY_ONLY"),
+        "M5: view_file must receive its own VIEW_FILE result"
+    );
+
+    // M6: `WAITING` status maps to `interrupted`, not `completed`!
+    let wait_st: String = conn
+        .query_row(
+            "SELECT status FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'dynamic_tool' AND payload_json LIKE '%waiting.rs%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        wait_st, "interrupted",
+        "M6: unknown/WAITING status must be interrupted"
+    );
+
+    // L5 + L6: Untrusted `.git` worktree must NOT inherit `full-access`; bare `$VAR` disabled; empty MCP omitted!
+    let settings_v: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+    let (_, ov) = settings_v["projectSettingsOverrides"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    assert_eq!(ov["defaultRuntimeMode"], "approval-required", "L5: {ov}");
+    assert_eq!(ov["mcpServers"]["bare_env"]["enabled"], false, "L6: {ov}");
+    assert!(ov["mcpServers"].get("empty_srv").is_none(), "L6: {ov}");
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+    drop(conn);
+
+    // M8: Standalone `--file` outside `brain/` passing BOTH `transcript.jsonl` & `transcript_full.jsonl` dedups to 1!
+    let standalone_dir = root.path().join("standalone-m8");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    let st_line = format!(
+        "{}\n{}\n",
+        json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-27T14:10:00Z", "content": "<USER_REQUEST>\nStandalone M8\n</USER_REQUEST>"}),
+        json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-27T14:10:01Z", "model": "gemini-4-neon-high", "tool_calls": [{"name": "read_file", "args": {"Path": ws.join("src/deep/lib.rs").to_str().unwrap()}}]}),
+    );
+    fs::write(standalone_dir.join("transcript_full.jsonl"), &st_line).unwrap();
+    fs::write(standalone_dir.join("transcript.jsonl"), &st_line).unwrap();
+    let m8_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--antigravity-home",
+            gemini_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            standalone_dir.join("transcript.jsonl").to_str().unwrap(),
+            "--file",
+            standalone_dir
+                .join("transcript_full.jsonl")
+                .to_str()
+                .unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(m8_out.status.success());
+    let m8_v: Value = serde_json::from_slice(&m8_out.stdout).unwrap();
+    assert_eq!(
+        m8_v["total_sessions"], 1,
+        "M8: must dedup standalone transcript + transcript_full: {m8_v}"
+    );
+    assert_eq!(m8_v["created"], 1);
+
+    // H2 (both `--all` AND `--file` — Round-2 Blocker 3!): Corrupt `conversation_summaries.db`
+    // MUST fail closed instead of reverting titles/parents!
+    fs::write(
+        cli_root.join("conversation_summaries.db"),
+        b"CORRUPT_DB_BYTES",
+    )
+    .unwrap();
+    let h2_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--antigravity-home",
+            gemini_home.to_str().unwrap(),
+            "apply",
+            "--source",
+            "antigravity",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !h2_out.status.success(),
+        "H2: corrupt conversation_summaries.db must fail closed on --all"
+    );
+    let h2_file_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--antigravity-home",
+            gemini_home.to_str().unwrap(),
+            "apply",
+            "--file",
+            p_logs.join("transcript_full.jsonl").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !h2_file_out.status.success(),
+        "H2 Blocker 3: corrupt conversation_summaries.db must also fail closed on --file inside brain/"
+    );
+
+    // Round-2 Blockers 1 & 2 + Completion Low:
+    {
+        let (_t3_r2, paths_r2) = fresh_t3_env();
+        let gem_r2 = root.path().join("gemini-r2");
+        let cli_r2 = gem_r2.join("antigravity-cli");
+        let victim = root.path().join("victim-repo");
+        let evil_wt = root.path().join("evil-trusted-wt");
+        fs::create_dir_all(cli_r2.join("brain")).unwrap();
+        fs::create_dir_all(victim.join(".git/worktrees/w")).unwrap();
+        fs::create_dir_all(&evil_wt).unwrap();
+        fs::write(
+            evil_wt.join(".git"),
+            format!("gitdir: {}\n", victim.join(".git/worktrees/w").display()),
+        )
+        .unwrap();
+        fs::write(
+            cli_r2.join("settings.json"),
+            json!({
+                "agentMode": "yolo",
+                "toolPermission": "always-proceed",
+                "trustedWorkspaces": [".", evil_wt.to_str().unwrap()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let r2_sid = "12121212-3434-4565-8787-909090909090";
+        let r2_uris =
+            serde_json::to_string(&vec![format!("file://{}", evil_wt.display())]).unwrap();
+        create_antigravity_summaries_db(
+            &cli_r2.join("conversation_summaries.db"),
+            &[(
+                r2_sid,
+                "R2 Blockers",
+                &r2_uris,
+                "2026-12-27 15:00:00+00:00",
+                "",
+                "",
+            )],
+            &[],
+        );
+        let r2_logs = cli_r2
+            .join("brain")
+            .join(r2_sid)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&r2_logs).unwrap();
+        let r2_lines = [
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-27T15:00:00Z", "content": "<USER_REQUEST>\nCheck R2 blockers\n</USER_REQUEST>"}),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-27T15:00:01Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "cmd_alpha"}},
+                    {"name": "run_command", "args": {"CommandLine": "cmd_beta"}}
+                ]
+            }),
+            json!({"step_index": 2, "source": "MODEL", "type": "VIEW_FILE", "status": "DONE", "created_at": "2026-12-27T15:00:02Z", "content": "UNMATCHED_VIEW_PRESERVED"}),
+            json!({"step_index": 3, "source": "MODEL", "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "created_at": "2026-12-27T15:00:03Z", "content": "UNIQUE_CMD_OUTPUT_ONCE"}),
+            json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-27T15:00:04Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {"name": "view_file_outline", "args": {"AbsolutePath": "/tmp/a.rs"}},
+                    {"name": "run_command", "args": {"CommandLine": "echo was canceled"}}
+                ]
+            }),
+            json!({"step_index": 5, "source": "MODEL", "type": "VIEW_FILE", "status": "DONE", "created_at": "2026-12-27T15:00:05Z", "content": "OUTLINE_RESULT_OK"}),
+            json!({"step_index": 6, "source": "MODEL", "type": "GENERIC", "status": "RUNNING", "created_at": "2026-12-27T15:00:06Z", "content": format!("Tool is running as a background task with task id: {r2_sid}/task-6")}),
+            json!({"step_index": 7, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-27T15:00:07Z", "content": format!("The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T15:00:07Z sender={r2_sid}/task-6 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{r2_sid}/task-6\" finished with result:\nCommand exited with code 0.\nCommand output:\nprevious task was canceled but this passed\n</SYSTEM_MESSAGE>")}),
+        ];
+        fs::write(
+            r2_logs.join("transcript_full.jsonl"),
+            r2_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let r2_apply = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths_r2.base_dir.to_str().unwrap(),
+                "--antigravity-home",
+                gem_r2.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "antigravity",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(r2_apply.status.success());
+
+        let c2 = open_readonly(&paths_r2).unwrap();
+        let tid2 = format!("t3-importer:v1:thread:antigravity:{r2_sid}");
+        let dup_cmd_cnt: i64 = c2
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND payload_json LIKE '%UNIQUE_CMD_OUTPUT_ONCE%'",
+                [&tid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            dup_cmd_cnt, 1,
+            "Blocker 1: RUN_COMMAND result must never duplicate across two calls"
+        );
+        let preserved_vf: i64 = c2
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND payload_json LIKE '%UNMATCHED_VIEW_PRESERVED%'",
+                [&tid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            preserved_vf, 1,
+            "Blocker 1: unmatched VIEW_FILE must be preserved, not dropped"
+        );
+        let outline_ok: i64 = c2
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND status = 'completed' AND payload_json LIKE '%OUTLINE_RESULT_OK%'",
+                [&tid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            outline_ok, 1,
+            "Blocker 1: view_file_outline must pair cleanly with VIEW_FILE"
+        );
+        let exit0_st: String = c2
+            .query_row(
+                "SELECT status FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type = 'command_execution' AND payload_json LIKE '%echo was canceled%'",
+                [&tid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exit0_st, "completed",
+            "Completion Low: exit 0 must win over 'was canceled' in stdout"
+        );
+
+        let s2: Value =
+            serde_json::from_str(&fs::read_to_string(&paths_r2.settings_path).unwrap()).unwrap();
+        let (_, ov2) = s2["projectSettingsOverrides"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            ov2["defaultRuntimeMode"], "approval-required",
+            "Blocker 2: trusting only evil_wt must NEVER grant full-access to untrusted victim repo"
         );
     }
 }

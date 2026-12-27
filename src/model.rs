@@ -140,7 +140,10 @@ impl SourceKind {
     }
 
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Codex | Self::OpenCode)
+        matches!(
+            self,
+            Self::ClaudeCode | Self::Codex | Self::OpenCode | Self::Antigravity
+        )
     }
 }
 
