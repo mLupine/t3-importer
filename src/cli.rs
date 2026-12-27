@@ -8,7 +8,7 @@ use crate::model::SourceKind;
 #[command(
     name = "t3-importer",
     version,
-    about = "Full-fidelity, idempotent importer of Claude Code and Codex sessions into T3 Code"
+    about = "Full-fidelity, idempotent importer of Claude Code, Codex, and OpenCode sessions into T3 Code"
 )]
 pub struct Cli {
     /// Override T3 Code base directory (default: $T3CODE_HOME or ~/.t3).
@@ -22,6 +22,10 @@ pub struct Cli {
     /// Override Codex home directory (default: $CODEX_HOME or ~/.codex).
     #[arg(long, global = true)]
     pub codex_home: Option<PathBuf>,
+
+    /// Override OpenCode data directory (default: $OPENCODE_DATA_DIR, $XDG_DATA_HOME/opencode, or ~/.local/share/opencode).
+    #[arg(long, global = true)]
+    pub opencode_home: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -46,7 +50,11 @@ impl SourceArg {
         match self {
             Self::Claude => vec![SourceKind::ClaudeCode],
             Self::Codex => vec![SourceKind::Codex],
-            Self::All => vec![SourceKind::ClaudeCode, SourceKind::Codex],
+            Self::All => vec![
+                SourceKind::ClaudeCode,
+                SourceKind::Codex,
+                SourceKind::OpenCode,
+            ],
             Self::Opencode => vec![SourceKind::OpenCode],
             Self::Antigravity => vec![SourceKind::Antigravity],
             Self::GrokBuild => vec![SourceKind::GrokBuild],

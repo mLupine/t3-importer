@@ -140,7 +140,7 @@ impl SourceKind {
     }
 
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Codex)
+        matches!(self, Self::ClaudeCode | Self::Codex | Self::OpenCode)
     }
 }
 
@@ -310,6 +310,8 @@ pub struct CanonicalSession {
     pub model_selection: ModelSelection,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
     pub pull_requests: Vec<PullRequestRef>,
     pub latest_context_usage: Option<TokenUsage>,
     pub total_cost_usd: Option<String>,

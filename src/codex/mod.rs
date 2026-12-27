@@ -7,11 +7,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::claude::jsonl::{NoImportableTurnsError, resolve_project_and_worktree};
@@ -157,85 +155,16 @@ impl CodexSourceConfig {
         candidates.into_iter().map(|(_, p)| p).collect()
     }
 
-    /// Opens a Codex SQLite database strictly read-only, never creating `-shm` or `-wal` files in
-    /// `codex_home` (M5) and failing closed with `Err` if a non-empty WAL or locked DB cannot be
-    /// queried (M6):
-    /// - When `<path>-wal` is absent or `0` bytes (zero uncheckpointed WAL frames), opens with
-    ///   `file:<path>?mode=ro&immutable=1` FIRST so SQLite never creates `-shm`/`-wal` sidecars.
-    /// - When `<path>-wal` exists and is non-empty (`len() > 0`), opens with standard
-    ///   `SQLITE_OPEN_READ_ONLY` so live uncheckpointed WAL frames are read accurately.
-    pub fn open_sqlite_ro_checked(path: &Path) -> Result<Connection> {
-        if !is_regular_non_symlink_file(path) {
-            bail!(
-                "Codex SQLite database {} is missing or is a symlink",
-                path.display()
-            );
-        }
-        let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
-        let wal_has_frames = match fs::symlink_metadata(&wal_path) {
-            Err(_) => false,
-            Ok(m) => {
-                if m.file_type().is_symlink() {
-                    bail!(
-                        "refusing symlinked WAL file {} next to Codex database",
-                        wal_path.display()
-                    );
-                }
-                m.len() > 0
-            }
-        };
-
-        if !wal_has_frames {
-            let encoded = encode_sqlite_file_uri_path(path)
-                .with_context(|| format!("encoding SQLite URI for {}", path.display()))?;
-            let uri = format!("file:{encoded}?mode=ro&immutable=1");
-            let uri_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let conn = Connection::open_with_flags(&uri, uri_flags)
-                .with_context(|| format!("opening Codex database {}", path.display()))?;
-            conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
-                .with_context(|| format!("probing Codex database {}", path.display()))?;
-            return Ok(conn);
-        }
-
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)
-            .with_context(|| format!("opening live WAL Codex database {}", path.display()))?;
-        let _ = conn.busy_timeout(Duration::from_secs(2));
-        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
-            .with_context(|| {
-                format!(
-                    "reading live WAL Codex database {} (database may be exclusively locked or in a read-only directory with an uncheckpointed WAL)",
-                    path.display()
-                )
-            })?;
-        Ok(conn)
+    /// Opens a Codex SQLite database strictly read-only without creating `-shm` or `-wal` sidecars
+    /// in `codex_home` and failing closed on locked or corrupt databases (`M5` / `M6` / `M7` / `L14`).
+    pub fn open_sqlite_ro_checked(path: &Path) -> Result<crate::opencode::RoSqliteConn> {
+        crate::opencode::open_external_sqlite_ro_checked(path, "Codex")
     }
 
     /// Best-effort read-only open for optional auxiliary DBs (`memories_*.sqlite`, `goals_*.sqlite`).
-    pub fn open_sqlite_ro(path: &Path) -> Option<Connection> {
+    pub fn open_sqlite_ro(path: &Path) -> Option<crate::opencode::RoSqliteConn> {
         Self::open_sqlite_ro_checked(path).ok()
     }
-}
-
-fn encode_sqlite_file_uri_path(path: &Path) -> Option<String> {
-    let raw = path.to_str()?;
-    let mut out = String::with_capacity(raw.len() + 8);
-    if !raw.starts_with('/') {
-        out.push('/');
-    }
-    for ch in raw.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '?' => out.push_str("%3f"),
-            '#' => out.push_str("%23"),
-            ' ' => out.push_str("%20"),
-            '\\' => out.push('/'),
-            other => out.push(other),
-        }
-    }
-    Some(out)
 }
 
 /// Peeks at the first non-empty JSON record of `path` to auto-detect Codex rollout JSONL files
@@ -1223,6 +1152,7 @@ fn load_codex_session_internal(
         model_selection: final_model_selection,
         created_at,
         updated_at,
+        archived_at: None,
         pull_requests,
         latest_context_usage,
         total_cost_usd: None,
@@ -1480,8 +1410,12 @@ fn build_codex_subagent(
         && !state_idx.top_level_thread_ids.contains(&req.child_id);
 
     let mut child_session: Option<Box<CanonicalSession>> = None;
-    if parent_allowed
-        && parent_depth < MAX_SUBAGENT_DEPTH
+    if parent_allowed && parent_depth >= MAX_SUBAGENT_DEPTH {
+        warnings.push(format!(
+            "skipped nested Codex subagent `{}` beyond maximum recursion depth ({MAX_SUBAGENT_DEPTH})",
+            req.child_id
+        ));
+    } else if parent_allowed
         && !visited.contains(&req.child_id)
         && let Ok(child_nid) = NativeSessionId::new(req.child_id.clone())
     {
@@ -1495,7 +1429,8 @@ fn build_codex_subagent(
             parent_depth + 1,
             true,
         ) {
-            Ok(cs) => {
+            Ok(mut cs) => {
+                warnings.append(&mut cs.warnings);
                 child_session = Some(Box::new(cs));
             }
             Err(err) if err.downcast_ref::<NoImportableTurnsError>().is_some() => {}

@@ -80,6 +80,7 @@ pub struct ExistingThreadCache {
     pub thread_payload_json: Option<String>,
     pub thread_updated_at: Option<String>,
     pub user_renamed_title: bool,
+    pub user_unarchived: bool,
     pub provider_sessions: HashMap<String, String>,
     pub provider_bindings: HashSet<String>,
     pub provider_threads: HashMap<String, (String, Option<String>)>,
@@ -118,6 +119,19 @@ impl ExistingThreadCache {
         if cache.thread_deleted {
             return Ok(cache);
         }
+        cache.user_unarchived = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM orchestration_events
+                     WHERE aggregate_kind = 'thread'
+                       AND stream_id = ?1
+                       AND event_type LIKE '%unarchive%'
+                 )",
+                [tid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
 
         {
             let mut stmt = conn.prepare(
@@ -422,6 +436,7 @@ pub enum PreparedOp {
         pt_id: String,
         created: String,
         updated: String,
+        archived_at: Option<String>,
         payload_json: String,
         is_child: bool,
     },
@@ -430,6 +445,7 @@ pub enum PreparedOp {
         session_title: String,
         updated: String,
         git_branch: Option<String>,
+        archived_at: Option<String>,
         incoming_prs: Value,
         desired_fork: Option<Value>,
         is_child: bool,
@@ -1420,6 +1436,7 @@ fn execute_one_op(
             pt_id,
             created,
             updated,
+            archived_at,
             payload_json,
             is_child,
         } => {
@@ -1443,7 +1460,7 @@ fn execute_one_op(
                         thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
                         active_provider_thread_id, created_at, updated_at, archived_at, deleted_at,
                         payload_json, provider_instance_id, fork_run_ids_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?11, NULL)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, NULL)",
                     params![
                         tid,
                         final_pid,
@@ -1454,6 +1471,7 @@ fn execute_one_op(
                         pt_id,
                         created,
                         updated,
+                        archived_at,
                         final_payload,
                         driver,
                     ],
@@ -1487,25 +1505,41 @@ fn execute_one_op(
             session_title,
             updated,
             git_branch,
+            archived_at,
             incoming_prs,
             desired_fork,
             is_child,
         } => {
             // Always re-read live thread row inside TX so concurrent T3 renames / model switches /
-            // PR links are 100% preserved!
-            let row: Option<(String, String, i64)> = tx
+            // PR links / unarchives are 100% preserved!
+            let row: Option<(String, String, Option<String>, i64)> = tx
                 .query_row(
-                    "SELECT payload_json, updated_at,
+                    "SELECT payload_json, updated_at, archived_at,
                             COALESCE(json_extract(payload_json, '$.titleRenamed'), 0)
                      FROM orchestration_v2_projection_threads
                      WHERE thread_id = ?1 AND deleted_at IS NULL",
                     [tid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((existing_raw, existing_updated_at, renamed)) = row else {
+            let Some((existing_raw, existing_updated_at, existing_archived_col, renamed)) = row
+            else {
                 return Ok(());
             };
+            let user_unarchived = tx
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM orchestration_events
+                         WHERE aggregate_kind = 'thread'
+                           AND stream_id = ?1
+                           AND event_type LIKE '%unarchive%'
+                     )",
+                    [tid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0;
+            let mut effective_archived_col = existing_archived_col;
             let user_renamed_title = renamed != 0;
             let mut merged: Value = serde_json::from_str(&existing_raw)?;
             let mut changed = false;
@@ -1547,6 +1581,14 @@ fn execute_one_op(
                     obj.insert("branch".to_string(), Value::String(b.clone()));
                     changed = true;
                 }
+                if !user_unarchived
+                    && obj.get("archivedAt").is_none_or(Value::is_null)
+                    && let Some(arch) = archived_at
+                {
+                    obj.insert("archivedAt".to_string(), Value::String(arch.clone()));
+                    effective_archived_col = Some(arch.clone());
+                    changed = true;
+                }
                 if let Some(fork_val) = desired_fork
                     && obj.get("forkedFrom") != Some(fork_val)
                 {
@@ -1581,9 +1623,15 @@ fn execute_one_op(
                 let merged_str = serde_json::to_string(&merged)?;
                 tx.execute(
                     "UPDATE orchestration_v2_projection_threads
-                     SET title = ?1, updated_at = ?2, payload_json = ?3
-                     WHERE thread_id = ?4",
-                    params![effective_title, monotonic_updated, merged_str, tid],
+                     SET title = ?1, updated_at = ?2, archived_at = ?3, payload_json = ?4
+                     WHERE thread_id = ?5",
+                    params![
+                        effective_title,
+                        monotonic_updated,
+                        effective_archived_col,
+                        merged_str,
+                        tid
+                    ],
                 )?;
                 if !*is_child {
                     metrics.thread_updated = true;

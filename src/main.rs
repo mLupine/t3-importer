@@ -14,6 +14,9 @@ use t3_importer::codex::{CodexSourceConfig, looks_like_codex_rollout, probe_roll
 use t3_importer::model::{
     CanonicalSession, DiscoveredSession, NativeSessionId, SourceKind, ThreadState,
 };
+use t3_importer::opencode::{
+    OpenCodeSourceConfig, looks_like_opencode_file, probe_opencode_file_session_key,
+};
 use t3_importer::plan::{PlanOptions, SessionPlan, plan_session};
 use t3_importer::t3::read::ExistingT3State;
 use t3_importer::t3::verify::verify_imported_state;
@@ -61,11 +64,36 @@ fn main() -> Result<()> {
         Some(dir) => CodexSourceConfig::from_codex_home(dir),
         None => CodexSourceConfig::default_paths()?,
     };
+    let opencode_cfg = match cli.opencode_home {
+        Some(dir) => OpenCodeSourceConfig::from_data_dir(dir),
+        None => OpenCodeSourceConfig::default_paths()?,
+    };
 
     match cli.command {
-        Commands::Scan(args) => cmd_scan(&t3_paths, &claude_cfg, &codex_cfg, &args, cli.json),
-        Commands::Plan(args) => cmd_plan(&t3_paths, &claude_cfg, &codex_cfg, &args, cli.json),
-        Commands::Apply(args) => cmd_apply(&t3_paths, &claude_cfg, &codex_cfg, &args, cli.json),
+        Commands::Scan(args) => cmd_scan(
+            &t3_paths,
+            &claude_cfg,
+            &codex_cfg,
+            &opencode_cfg,
+            &args,
+            cli.json,
+        ),
+        Commands::Plan(args) => cmd_plan(
+            &t3_paths,
+            &claude_cfg,
+            &codex_cfg,
+            &opencode_cfg,
+            &args,
+            cli.json,
+        ),
+        Commands::Apply(args) => cmd_apply(
+            &t3_paths,
+            &claude_cfg,
+            &codex_cfg,
+            &opencode_cfg,
+            &args,
+            cli.json,
+        ),
         Commands::Verify => cmd_verify(&t3_paths, cli.json),
     }
 }
@@ -106,7 +134,7 @@ fn ensure_sources_implemented(source_arg: SourceArg) -> Result<Vec<SourceKind>> 
     for source in &sources {
         if !source.is_implemented() {
             bail!(
-                "source `{}` is modeled in the domain IR but not yet implemented (supported: `--source claude`, `--source codex`, `--source all`; OpenCode, Antigravity, and Grok Build are planned next)",
+                "source `{}` is modeled in the domain IR but not yet implemented (supported: `--source claude`, `--source codex`, `--source opencode`, `--source all`; Antigravity and Grok Build are planned next)",
                 source
             );
         }
@@ -142,6 +170,7 @@ fn discover_for_sources(
     sources: &[SourceKind],
     claude_cfg: &ClaudeSourceConfig,
     codex_cfg: &CodexSourceConfig,
+    opencode_cfg: &OpenCodeSourceConfig,
 ) -> Result<Vec<DiscoveredSession>> {
     let mut all = Vec::new();
     for src in sources {
@@ -151,6 +180,9 @@ fn discover_for_sources(
             }
             SourceKind::Codex => {
                 all.extend(t3_importer::codex::discover_sessions(codex_cfg)?);
+            }
+            SourceKind::OpenCode => {
+                all.extend(t3_importer::opencode::discover_sessions(opencode_cfg)?);
             }
             other => ensure_sources_implemented(match other {
                 SourceKind::OpenCode => SourceArg::Opencode,
@@ -169,6 +201,7 @@ fn cmd_scan(
     t3_paths: &T3Paths,
     claude_cfg: &ClaudeSourceConfig,
     codex_cfg: &CodexSourceConfig,
+    opencode_cfg: &OpenCodeSourceConfig,
     args: &ScanArgs,
     as_json: bool,
 ) -> Result<()> {
@@ -178,7 +211,7 @@ fn cmd_scan(
     let schema = check_schema_compatible(&conn, false)?;
     let existing = ExistingT3State::load_summary(&conn)?;
 
-    let mut discovered = discover_for_sources(&sources, claude_cfg, codex_cfg)?;
+    let mut discovered = discover_for_sources(&sources, claude_cfg, codex_cfg, opencode_cfg)?;
     if let Some(proj_filter) = &args.project {
         discovered.retain(|s| s.cwd.as_ref().is_some_and(|c| c.starts_with(proj_filter)));
     }
@@ -284,12 +317,12 @@ fn cmd_scan(
         if !out.rows.is_empty() {
             println!();
             println!(
-                "{:<7} {:<38} {:<24} {:<14} {:<7} TITLE / CWD",
+                "{:<8} {:<38} {:<24} {:<14} {:<7} TITLE / CWD",
                 "SOURCE", "SESSION ID", "STATUS", "ENTRY", "SUBAGTS"
             );
             for r in &out.rows {
                 println!(
-                    "{:<7} {:<38} {:<24} {:<14} {:<7} {} ({})",
+                    "{:<8} {:<38} {:<24} {:<14} {:<7} {} ({})",
                     r.source.slug(),
                     sanitize_terminal(&r.session_id),
                     r.status,
@@ -323,6 +356,8 @@ enum SessionCandidate {
         rollout_hint: Option<PathBuf>,
     },
     CodexFiles(Vec<PathBuf>),
+    OpenCodeSession(NativeSessionId),
+    OpenCodeFile(PathBuf),
 }
 
 fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> {
@@ -334,6 +369,12 @@ fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> 
             .first()
             .and_then(|p| probe_rollout_session_key(p))
             .map(|sid| (SourceKind::Codex, sid)),
+        SessionCandidate::OpenCodeSession(session_id) => {
+            Some((SourceKind::OpenCode, session_id.as_str().to_string()))
+        }
+        SessionCandidate::OpenCodeFile(p) => {
+            probe_opencode_file_session_key(p).map(|sid| (SourceKind::OpenCode, sid))
+        }
         SessionCandidate::ClaudeFile(p) => {
             if is_regular_non_symlink_file(p) {
                 canonicalize_clean(p)
@@ -349,7 +390,7 @@ fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> 
 impl SessionCandidate {
     fn display_label(&self) -> String {
         match self {
-            Self::ClaudeFile(p) => p.display().to_string(),
+            Self::ClaudeFile(p) | Self::OpenCodeFile(p) => p.display().to_string(),
             Self::CodexFiles(paths) => paths
                 .iter()
                 .map(|p| p.display().to_string())
@@ -363,6 +404,7 @@ impl SessionCandidate {
                 session_id,
                 rollout_hint: None,
             } => format!("codex:{session_id}"),
+            Self::OpenCodeSession(session_id) => format!("opencode:{session_id}"),
         }
     }
 }
@@ -370,6 +412,7 @@ impl SessionCandidate {
 fn load_candidate_session(
     claude_cfg: &ClaudeSourceConfig,
     codex_cfg: &CodexSourceConfig,
+    opencode_cfg: &OpenCodeSourceConfig,
     candidate: &SessionCandidate,
 ) -> Result<CanonicalSession> {
     match candidate {
@@ -383,6 +426,12 @@ fn load_candidate_session(
             session_id,
             rollout_hint,
         } => t3_importer::codex::load_session_by_id(codex_cfg, session_id, rollout_hint.as_deref()),
+        SessionCandidate::OpenCodeSession(session_id) => {
+            t3_importer::opencode::load_session_by_id(opencode_cfg, session_id)
+        }
+        SessionCandidate::OpenCodeFile(p) => {
+            t3_importer::opencode::load_session_from_path(opencode_cfg, p)
+        }
     }
 }
 
@@ -397,6 +446,7 @@ fn discovered_to_candidate(d: DiscoveredSession) -> SessionCandidate {
                 rollout_hint,
             }
         }
+        SourceKind::OpenCode => SessionCandidate::OpenCodeSession(d.native_session_id),
         _ => SessionCandidate::ClaudeFile(d.transcript_path),
     }
 }
@@ -406,6 +456,7 @@ fn discovered_to_candidate(d: DiscoveredSession) -> SessionCandidate {
 fn select_candidates(
     claude_cfg: &ClaudeSourceConfig,
     codex_cfg: &CodexSourceConfig,
+    opencode_cfg: &OpenCodeSourceConfig,
     existing: &ExistingT3State,
     sel: &SelectionArgs,
 ) -> Result<(Vec<SessionCandidate>, bool, usize)> {
@@ -423,10 +474,16 @@ fn select_candidates(
         if !f.is_file() {
             bail!("transcript file not found: {}", f.display());
         }
-        let use_codex = sel.source == SourceArg::Codex
+        let use_opencode = sel.source == SourceArg::Opencode
             || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
-                && looks_like_codex_rollout(f));
-        if use_codex {
+                && looks_like_opencode_file(f));
+        let use_codex = !use_opencode
+            && (sel.source == SourceArg::Codex
+                || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
+                    && looks_like_codex_rollout(f)));
+        if use_opencode {
+            candidates.push(SessionCandidate::OpenCodeFile(f.clone()));
+        } else if use_codex {
             if let Some(sid) = probe_rollout_session_key(f)
                 && let Some(SessionCandidate::CodexFiles(existing_group)) =
                     candidates.iter_mut().find(|c| {
@@ -447,7 +504,7 @@ fn select_candidates(
     }
 
     if sel.all || !sel.sessions.is_empty() || sel.project.is_some() {
-        let discovered = discover_for_sources(&sources, claude_cfg, codex_cfg)?;
+        let discovered = discover_for_sources(&sources, claude_cfg, codex_cfg, opencode_cfg)?;
         if !sel.sessions.is_empty() {
             for wanted in &sel.sessions {
                 let matches: Vec<DiscoveredSession> = discovered
@@ -504,6 +561,7 @@ fn cmd_plan(
     t3_paths: &T3Paths,
     claude_cfg: &ClaudeSourceConfig,
     codex_cfg: &CodexSourceConfig,
+    opencode_cfg: &OpenCodeSourceConfig,
     args: &SelectionArgs,
     as_json: bool,
 ) -> Result<()> {
@@ -511,7 +569,7 @@ fn cmd_plan(
     let schema = check_schema_compatible(&conn, false)?;
     let existing = ExistingT3State::load_summary(&conn)?;
     let (candidates, explicit, prefiltered_skips) =
-        select_candidates(claude_cfg, codex_cfg, &existing, args)?;
+        select_candidates(claude_cfg, codex_cfg, opencode_cfg, &existing, args)?;
 
     let opts = PlanOptions {
         include_t3_originated: args.include_t3_originated,
@@ -525,7 +583,7 @@ fn cmd_plan(
     let mut seen_sessions: HashSet<(SourceKind, String)> = HashSet::new();
     let mut skipped_empty = 0usize;
     for cand in &candidates {
-        let s = match load_candidate_session(claude_cfg, codex_cfg, cand) {
+        let s = match load_candidate_session(claude_cfg, codex_cfg, opencode_cfg, cand) {
             Ok(s) => s,
             Err(err) if !explicit && err.downcast_ref::<NoImportableTurnsError>().is_some() => {
                 skipped_empty += 1;
@@ -558,12 +616,12 @@ fn cmd_plan(
             );
         }
         println!(
-            "{:<7} {:<38} {:<22} {:<6} {:<6} {:<5} {:<5} TITLE",
+            "{:<8} {:<38} {:<22} {:<6} {:<6} {:<5} {:<5} TITLE",
             "SOURCE", "SESSION ID", "ACTION", "TURNS", "ITEMS", "ATTS", "ARTS"
         );
         for p in &plans {
             println!(
-                "{:<7} {:<38} {:<22} {:<6} {:<6} {:<5} {:<5} {}",
+                "{:<8} {:<38} {:<22} {:<6} {:<6} {:<5} {:<5} {}",
                 p.source.slug(),
                 sanitize_terminal(p.native_session_id.as_str()),
                 p.action.label(),
@@ -614,6 +672,7 @@ fn cmd_apply(
     t3_paths: &T3Paths,
     claude_cfg: &ClaudeSourceConfig,
     codex_cfg: &CodexSourceConfig,
+    opencode_cfg: &OpenCodeSourceConfig,
     args: &t3_importer::cli::ApplyArgs,
     as_json: bool,
 ) -> Result<()> {
@@ -651,8 +710,13 @@ fn cmd_apply(
     };
 
     let mut existing = ExistingT3State::load_summary(&conn)?;
-    let (candidates, explicit, prefiltered_skips) =
-        select_candidates(claude_cfg, codex_cfg, &existing, &args.selection)?;
+    let (candidates, explicit, prefiltered_skips) = select_candidates(
+        claude_cfg,
+        codex_cfg,
+        opencode_cfg,
+        &existing,
+        &args.selection,
+    )?;
     let opts = PlanOptions {
         include_t3_originated: args.selection.include_t3_originated,
         include_external_mirrors: args.selection.include_external_mirrors,
@@ -678,7 +742,7 @@ fn cmd_apply(
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let session = match load_candidate_session(claude_cfg, codex_cfg, cand) {
+        let session = match load_candidate_session(claude_cfg, codex_cfg, opencode_cfg, cand) {
             Ok(s) => s,
             Err(err) if !explicit && err.downcast_ref::<NoImportableTurnsError>().is_some() => {
                 skipped += 1;

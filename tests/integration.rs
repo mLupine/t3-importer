@@ -5344,9 +5344,11 @@ service_tier = "priority"
         let root = TempDir::new().unwrap();
         let claude_home = root.path().join("claude-m8");
         let codex_home = root.path().join("codex-m8");
+        let opencode_home = root.path().join("opencode-m8");
         let ws = root.path().join("shared-ws");
         fs::create_dir_all(claude_home.join("projects/shared")).unwrap();
         fs::create_dir_all(codex_home.join("sessions/2026/12/27")).unwrap();
+        fs::create_dir_all(&opencode_home).unwrap();
         fs::create_dir_all(&ws).unwrap();
 
         let shared_uuid = "99999999-8888-4777-8666-555555555555";
@@ -5412,6 +5414,11 @@ service_tier = "priority"
 
         // M8: `apply --source all --all` creates BOTH threads without `skipped_t3_owned`!
         let both_apply = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("OPENCODE_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -5419,6 +5426,8 @@ service_tier = "priority"
                 claude_home.to_str().unwrap(),
                 "--codex-home",
                 codex_home.to_str().unwrap(),
+                "--opencode-home",
+                opencode_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -6865,4 +6874,2937 @@ fn codex_multisegment_six_probes_history_base_and_hybrid_edge_cases() {
 
     let report = verify_imported_state(&conn, &paths).unwrap();
     assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+}
+
+#[test]
+fn opencode_v2_v1_legacy_json_subagents_revert_steering_and_live_t3_decode() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let oc_home = root.path().join("opencode-data");
+    let oc_cfg_dir = oc_home.join("config");
+    let oc_plan_dir = oc_home.join(".opencode/plan");
+    let tool_out_dir = oc_home.join("tool-output");
+    let shell_dir = oc_home.join("shell/proj_main");
+    let storage_dir = oc_home.join("storage");
+    let main_repo = root.path().join("repo-main");
+    let wt_dir = root.path().join("repo-wt-feature");
+    for d in [
+        &oc_cfg_dir,
+        &oc_plan_dir,
+        &tool_out_dir,
+        &shell_dir,
+        &storage_dir,
+        &main_repo,
+        &wt_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Contained tool-output, background shell log, and plan markdown file.
+    let tool_out_file = tool_out_dir.join("tool_exec_full_1");
+    fs::write(&tool_out_file, "FULL_HYDRATED_EXEC_OUTPUT_PAYLOAD\n").unwrap();
+    fs::write(
+        shell_dir.join("sh_bg_1.out"),
+        "BACKGROUND_SHELL_HYDRATED_LOG https://github.com/acme/opencode-demo/pull/77\n",
+    )
+    .unwrap();
+    let plan_md = oc_plan_dir.join("2026-12-27-feature-plan.md");
+    fs::write(&plan_md, "# Feature Plan\n1. Ship OpenCode importer\n").unwrap();
+
+    // Outside file that an attacker tries to reference via `user.files[*].source.uri = file://...`
+    let outside_img = root.path().join("OUTSIDE_URI_SECRET.png");
+    fs::write(&outside_img, b"OUTSIDE_URI_SECRET_PIXELS").unwrap();
+
+    let db = Connection::open(oc_home.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE project (
+            id TEXT PRIMARY KEY,
+            worktree TEXT NOT NULL,
+            vcs TEXT,
+            name TEXT,
+            sandboxes TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE instruction_entry (
+            session_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT,
+            removed INTEGER DEFAULT 0 NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            PRIMARY KEY (session_id, key)
+        );
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            parent_id TEXT,
+            fork_session_id TEXT,
+            slug TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            title TEXT,
+            version TEXT NOT NULL,
+            permission TEXT,
+            revert TEXT,
+            agent TEXT,
+            model TEXT,
+            cost REAL DEFAULT 0 NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            call_id TEXT,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (message_id, ordinal)
+        );
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            parent_id TEXT,
+            slug TEXT NOT NULL,
+            directory TEXT NOT NULL,
+            title TEXT NOT NULL,
+            version TEXT NOT NULL,
+            permission TEXT,
+            revert TEXT,
+            agent TEXT,
+            model TEXT,
+            cost REAL DEFAULT 0 NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE message (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE part (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE todo (
+            session_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            status TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL,
+            PRIMARY KEY (session_id, position)
+        );",
+    )
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO project VALUES ('proj_main', ?1, 'git', 'repo-main', '[]', 1798370000000, 1798370100000)",
+        [main_repo.to_str().unwrap()],
+    )
+    .unwrap();
+
+    // 1. Era 2 (`session_v2` + normalized `session_part`) parent session in secondary worktree,
+    //    with child subagent, mid-loop steering user message, inline PNG, rejected `file://` URI,
+    //    all major tool types, multi-error turn, compaction, and `/undo` `revert` boundary!
+    let ses_v2_parent = "ses_v2_parent_0001";
+    let ses_v2_child = "ses_v2_child_0002";
+    let ses_v2_sibling = "ses_v2_sibling_0003";
+    let ses_v2_inline = "ses_v2_inline_0004";
+    let ses_v2_t3 = "ses_v2_t3owned_0005";
+    let ses_v1_only = "ses_v1_only_0006";
+
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1, 'proj_main', NULL, NULL, 'parent-slug', ?2, 'New session - 2026-12-27', '2.6.6', ?3, ?4, 'plan', ?5, 0.0425, 1798370000000, 1798370090000)",
+        rusqlite::params![
+            ses_v2_parent,
+            wt_dir.to_str().unwrap(),
+            json!([{"action": "*", "resource": "*", "effect": "allow"}]).to_string(),
+            json!({"messageID": "msg_reverted_turn3"}).to_string(),
+            json!({"providerID": "anthropic", "id": "claude-sonnet-4-5", "variant": "high"}).to_string(),
+        ],
+    )
+    .unwrap();
+
+    let png_b64 = BASE64.encode(TINY_PNG);
+    // Turn 1: user message + inline PNG + external file:// URI (must NOT read outside_img without inline base64!)
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_u1', ?1, 'user', 0, 1798370001000, 1798370001000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({
+                "text": format!("Implement OpenCode importer per {}", plan_md.display()),
+                "time": {"created": 1798370001000i64},
+                "files": [
+                    {
+                        "data": png_b64,
+                        "mime": "image/png",
+                        "source": {"type": "inline"},
+                        "name": "arch.png"
+                    },
+                    {
+                        "uri": format!("file://{}", outside_img.display()),
+                        "mime": "image/png",
+                        "source": {"type": "uri", "uri": format!("file://{}", outside_img.display())},
+                        "name": "stolen.png"
+                    }
+                ]
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+
+    // Assistant step 1 (`finish: "tool-calls"`): reasoning, shell (hydrating `sh_bg_1.out`), edit, write, todowrite, question, websearch, execute (`tool_exec_full_1`), subagent.
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_a1', ?1, 'assistant', 1, 1798370002000, 1798370010000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({
+                "agent": "plan",
+                "model": {"providerID": "anthropic", "id": "claude-sonnet-4-5", "variant": "high"},
+                "content": [],
+                "cost": 0.025,
+                "tokens": {"input": 1500, "output": 320, "reasoning": 90, "cache": {"read": 4000, "write": 500}},
+                "time": {"created": 1798370002000i64, "completed": 1798370010000i64},
+                "finish": "tool-calls"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+
+    let p_a1_parts = vec![
+        json!({"type": "reasoning", "text": "Checking SQLite v2 and v1 tables.", "time": {"created": 1798370002100i64, "completed": 1798370002500i64}}),
+        json!({
+            "type": "tool", "id": "call_sh1", "name": "shell",
+            "state": {"status": "completed", "input": {"command": "cargo test"}, "content": [], "metadata": {"shellID": "sh_bg_1", "exit": 0}},
+            "time": {"created": 1798370003000i64, "completed": 1798370004000i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_ed1", "name": "edit",
+            "state": {
+                "status": "completed",
+                "input": {"path": "src/lib.rs", "oldString": "a", "newString": "b"},
+                "content": [{"type": "text", "text": "Edited src/lib.rs"}],
+                "metadata": {"files": [{"file": "src/lib.rs", "status": "update", "patch": "@@ -1 +1 @@\n-a\n+b\n"}]}
+            },
+            "time": {"created": 1798370004100i64, "completed": 1798370004500i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_wr1", "name": "write",
+            "state": {"status": "completed", "input": {"path": "src/new.rs", "content": "pub fn ok() {}\n"}, "content": []},
+            "time": {"created": 1798370004600i64, "completed": 1798370004900i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_td1", "name": "todowrite",
+            "state": {"status": "completed", "input": {"todos": [{"content": "Map v2 schema", "status": "completed"}, {"content": "Map v1 schema", "status": "in_progress"}]}},
+            "time": {"created": 1798370005000i64, "completed": 1798370005200i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_q1", "name": "question",
+            "state": {"status": "completed", "input": {"questions": [{"header": "Scope", "question": "Include v1?"}]}, "metadata": {"answers": [["Yes"]]}},
+            "time": {"created": 1798370005300i64, "completed": 1798370005600i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_ws1", "name": "websearch",
+            "state": {"status": "completed", "input": {"query": "opencode sqlite schema"}, "content": [{"type": "text", "text": "Found schema docs"}]},
+            "time": {"created": 1798370005700i64, "completed": 1798370006000i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_ex1", "name": "execute",
+            "state": {
+                "status": "completed",
+                "input": {"code": "return await tools.context7.query()"},
+                "content": [
+                    {"type": "text", "text": "truncated..."},
+                    {"type": "file", "uri": format!("data:image/png;base64,{png_b64}"), "mime": "image/png", "name": "plot.png"}
+                ],
+                "metadata": {"outputPath": tool_out_file.to_str().unwrap(), "truncated": true}
+            },
+            "time": {"created": 1798370006100i64, "completed": 1798370006500i64}
+        }),
+        json!({
+            "type": "tool", "id": "call_sa1", "name": "subagent",
+            "state": {
+                "status": "completed",
+                "input": {"agent": "explore", "description": "Audit v1 rows", "prompt": "Count v1 rows"},
+                "content": [{"type": "text", "text": "7 v1-only rows found"}],
+                "metadata": {"sessionID": ses_v2_child, "status": "completed"}
+            },
+            "time": {"created": 1798370007000i64, "completed": 1798370009500i64}
+        }),
+    ];
+    for (ord, pv) in p_a1_parts.into_iter().enumerate() {
+        let pt = pv["type"].as_str().unwrap().to_string();
+        let cid = pv.get("id").and_then(Value::as_str).map(ToOwned::to_owned);
+        db.execute(
+            "INSERT INTO session_part VALUES ('msg_p_a1', ?1, ?2, ?3, ?4, 1798370003000, 1798370009000, ?5)",
+            rusqlite::params![ses_v2_parent, ord as i64, pt, cid, pv.to_string()],
+        )
+        .unwrap();
+    }
+
+    // Mid-loop steering user message (arrives right after `finish: "tool-calls"` before `stop`!):
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_steer', ?1, 'user', 2, 1798370012000, 1798370012000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({"text": "STEER_ALSO_SUPPORT_EXPORT_JSON", "time": {"created": 1798370012000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+
+    // Assistant step 2 (`finish: "stop"`): final reply + compaction + multi-error turn 2 + reverted turn 3!
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_a2', ?1, 'assistant', 3, 1798370013000, 1798370018000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({
+                "agent": "plan",
+                "model": {"providerID": "anthropic", "id": "claude-sonnet-4-5", "variant": "high"},
+                "content": [],
+                "cost": 0.0175,
+                "tokens": {"input": 2200, "output": 180, "reasoning": 0, "cache": {"read": 5000, "write": 0}},
+                "time": {"created": 1798370013000i64, "completed": 1798370018000i64},
+                "finish": "stop"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_part VALUES ('msg_p_a2', ?1, 0, 'text', NULL, 1798370014000, 1798370018000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({"type": "text", "text": "All OpenCode eras wired cleanly."}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_comp', ?1, 'compaction', 4, 1798370019000, 1798370019500, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({"status": "completed", "reason": "auto", "summary": "COMPACTION_SUMMARY_NOTE", "time": {"created": 1798370019000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+
+    // Turn 2 on parent: multi-error turn (assistant error A + idle error B -> both survive, Pass 2 noop!)
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_u2', ?1, 'user', 5, 1798370020000, 1798370020000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({"text": "Trigger rate limit probe", "time": {"created": 1798370020000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_a3', ?1, 'assistant', 6, 1798370021000, 1798370022000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({
+                "agent": "plan",
+                "model": {"providerID": "anthropic", "id": "claude-sonnet-4-5", "variant": "high"},
+                "content": [],
+                "error": {"type": "provider.rate-limit", "message": "OC_ERR_FIRST", "retryAfterMs": 1000},
+                "time": {"created": 1798370021000i64, "completed": 1798370022000i64},
+                "finish": "error"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_p_idle2', ?1, 'idle', 7, 1798370022500, 1798370022500, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({"outcome": "failed", "error": {"type": "provider.transport", "message": "OC_ERR_SECOND"}, "time": {"created": 1798370022500i64}}).to_string()
+        ],
+    )
+    .unwrap();
+
+    // Undone Turn 3 at/after `revert.messageID == "msg_reverted_turn3"` MUST NOT be imported!
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_reverted_turn3', ?1, 'user', 8, 1798370030000, 1798370030000, ?2)",
+        rusqlite::params![
+            ses_v2_parent,
+            json!({"text": "REVERTED_UNDONE_PROMPT_MUST_NOT_IMPORT", "time": {"created": 1798370030000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+
+    // Child subagent session (`parent_id = ses_v2_parent`):
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1, 'proj_main', ?2, NULL, 'child-slug', ?3, 'Child session - 2026-12-27', '2.6.6', NULL, NULL, 'explore', ?4, 0.0, 1798370007100, 1798370009000)",
+        rusqlite::params![
+            ses_v2_child,
+            ses_v2_parent,
+            wt_dir.to_str().unwrap(),
+            json!({"providerID": "openai", "id": "gpt-5-mini"}).to_string(),
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_c_u1', ?1, 'user', 0, 1798370007100, 1798370007100, ?2)",
+        rusqlite::params![
+            ses_v2_child,
+            json!({"text": "Count v1 rows", "time": {"created": 1798370007100i64}}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_c_a1', ?1, 'assistant', 1, 1798370007500, 1798370009000, ?2)",
+        rusqlite::params![
+            ses_v2_child,
+            json!({
+                "agent": "explore",
+                "model": {"providerID": "openai", "id": "gpt-5-mini"},
+                "content": [{"type": "text", "text": "SUBAGENT_CHILD_RESULT_7_ROWS"}],
+                "time": {"created": 1798370007500i64, "completed": 1798370009000i64},
+                "finish": "stop"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+
+    // Sibling session that tries to reference `ses_v2_child` (must NOT steal `ses_v2_child` or collide!):
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1, 'proj_main', NULL, NULL, 'sib', ?2, 'Sibling session', '2.6.6', NULL, NULL, 'build', NULL, 0.0, 1798370040000, 1798370045000)",
+        rusqlite::params![ses_v2_sibling, main_repo.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_s_u1', ?1, 'user', 0, 1798370040000, 1798370040000, ?2)",
+        rusqlite::params![
+            ses_v2_sibling,
+            json!({"text": "Ping child", "time": {"created": 1798370040000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_s_a1', ?1, 'assistant', 1, 1798370041000, 1798370045000, ?2)",
+        rusqlite::params![
+            ses_v2_sibling,
+            json!({
+                "agent": "build",
+                "model": {"providerID": "opencode", "id": "big-pickle"},
+                "content": [
+                    {
+                        "type": "tool", "id": "sib_sa", "name": "subagent",
+                        "state": {"status": "completed", "input": {"prompt": "steal"}, "metadata": {"sessionID": ses_v2_child}}
+                    },
+                    {"type": "text", "text": "Sibling done."}
+                ],
+                "time": {"created": 1798370041000i64, "completed": 1798370045000i64},
+                "finish": "stop"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+
+    // 2. Era 2-older inline `data.content[]` session (with `patch` tool) + ALSO duplicated in v1 `session` table
+    //    to prove v2 takes precedence without double-importing!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1, 'proj_main', NULL, NULL, 'inl', ?2, 'Inline v2 session', '2.2.0', NULL, NULL, 'build', NULL, 0.0, 1798370050000, 1798370055000)",
+        rusqlite::params![ses_v2_inline, main_repo.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session VALUES (?1, 'proj_main', NULL, 'inl', ?2, 'Old v1 duplicate title', '1.18.34', NULL, NULL, 'build', NULL, 0.0, 1798370050000, 1798370055000)",
+        rusqlite::params![ses_v2_inline, main_repo.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_inl_u1', ?1, 'user', 0, 1798370050000, 1798370050000, ?2)",
+        rusqlite::params![
+            ses_v2_inline,
+            json!({"text": "Apply inline patch", "time": {"created": 1798370050000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_inl_a1', ?1, 'assistant', 1, 1798370051000, 1798370055000, ?2)",
+        rusqlite::params![
+            ses_v2_inline,
+            json!({
+                "agent": "build",
+                "model": {"providerID": "openai", "id": "gpt-5"},
+                "content": [
+                    {
+                        "type": "tool", "id": "inl_patch_1", "name": "patch",
+                        "state": {
+                            "status": "completed",
+                            "input": {"patchText": "*** Begin Patch\n*** Add File: hello.txt\n+inline world\n*** End Patch\n"}
+                        }
+                    },
+                    {"type": "text", "text": "Patched inline."}
+                ],
+                "time": {"created": 1798370051000i64, "completed": 1798370055000i64},
+                "finish": "stop"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+
+    // 3. T3-originated OpenCode session (`instruction_entry` `key = 't3-code'`) -> skipped by default!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1, 'proj_main', NULL, NULL, 't3s', ?2, 'T3 hosted session', '2.6.6', NULL, NULL, 'build', NULL, 0.0, 1798370060000, 1798370065000)",
+        rusqlite::params![ses_v2_t3, main_repo.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO instruction_entry VALUES (?1, 't3-code', '<runtime_info>T3 Code</runtime_info>', 0, 1798370060000, 1798370060000)",
+        [ses_v2_t3],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('msg_t3_u1', ?1, 'user', 0, 1798370060000, 1798370060000, ?2)",
+        rusqlite::params![
+            ses_v2_t3,
+            json!({"text": "Run inside T3", "time": {"created": 1798370060000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+
+    // 4. Era 1 (`session` + `message` + `part` + `todo` table, v1-only):
+    db.execute(
+        "INSERT INTO session VALUES (?1, 'proj_main', NULL, 'v1s', ?2, 'Legacy v1 OpenCode session', '1.18.34', NULL, NULL, 'build', NULL, 0.0, 1798369000000, 1798369010000)",
+        rusqlite::params![ses_v1_only, main_repo.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO message VALUES ('v1_m1', ?1, 1798369000000, 1798369000000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({"role": "user", "time": {"created": 1798369000000i64}, "agent": "build"})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p1', 'v1_m1', ?1, 1798369000000, 1798369000000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({"type": "text", "text": "V1_USER_PROMPT_TEXT"}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO message VALUES ('v1_m2', ?1, 1798369001000, 1798369010000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({
+                "role": "assistant",
+                "parentID": "v1_m1",
+                "providerID": "opencode-go",
+                "modelID": "kimi-k3",
+                "variant": "medium",
+                "time": {"created": 1798369001000i64, "completed": 1798369010000i64},
+                "finish": "stop"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p2', 'v1_m2', ?1, 1798369002000, 1798369004000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({
+                "type": "tool", "tool": "edit", "callID": "v1_call_ed",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "src/v1.rs", "oldString": "x", "newString": "y"},
+                    "output": "ok",
+                    "metadata": {"filediff": {"file": "src/v1.rs", "patch": "@@ -1 +1 @@\n-x\n+y\n"}}
+                }
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    // v1 `patch` part referencing `src/v1.rs` (already emitted!) + `src/v1_extra.rs` (new -> emitted once!)
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p3', 'v1_m2', ?1, 1798369005000, 1798369005000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({"type": "patch", "hash": "abc1234", "files": ["src/v1.rs", "src/v1_extra.rs"]})
+                .to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p4', 'v1_m2', ?1, 1798369006000, 1798369009000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({"type": "text", "text": "V1_ASSISTANT_REPLY"}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p5', 'v1_m2', ?1, 1798369009500, 1798369010000, ?2)",
+        rusqlite::params![
+            ses_v1_only,
+            json!({"type": "step-finish", "reason": "stop", "cost": 0.01, "tokens": {"input": 400, "output": 80, "reasoning": 0, "cache": {"read": 100, "write": 0}}}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO todo VALUES (?1, 'Verify v1 todo table', 'completed', 'high', 0, 1798369005000, 1798369009000)",
+        [ses_v1_only],
+    )
+    .unwrap();
+    drop(db);
+
+    // 5. Era 0 pre-SQLite `storage/{session,message,part}/**/*.json`:
+    let ses_legacy_json = "ses_legacy_storage_0007";
+    fs::create_dir_all(storage_dir.join("session/proj_main")).unwrap();
+    fs::create_dir_all(storage_dir.join("message").join(ses_legacy_json)).unwrap();
+    fs::create_dir_all(storage_dir.join("part/leg_m1")).unwrap();
+    fs::create_dir_all(storage_dir.join("part/leg_m2")).unwrap();
+    fs::write(
+        storage_dir
+            .join("session/proj_main")
+            .join(format!("{ses_legacy_json}.json")),
+        json!({
+            "id": ses_legacy_json,
+            "projectID": "proj_main",
+            "directory": main_repo.to_str().unwrap(),
+            "title": "Pre-SQLite storage JSON session",
+            "time": {"created": 1798368000000i64, "updated": 1798368005000i64}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        storage_dir
+            .join("message")
+            .join(ses_legacy_json)
+            .join("leg_m1.json"),
+        json!({"id": "leg_m1", "role": "user", "time": {"created": 1798368000000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        storage_dir.join("part/leg_m1/leg_p1.json"),
+        json!({"id": "leg_p1", "type": "text", "text": "LEGACY_STORAGE_PROMPT"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        storage_dir
+            .join("message")
+            .join(ses_legacy_json)
+            .join("leg_m2.json"),
+        json!({
+            "id": "leg_m2",
+            "role": "assistant",
+            "providerID": "anthropic",
+            "modelID": "claude-3-7-sonnet",
+            "time": {"created": 1798368001000i64, "completed": 1798368005000i64}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        storage_dir.join("part/leg_m2/leg_p2.json"),
+        json!({"id": "leg_p2", "type": "text", "text": "LEGACY_STORAGE_REPLY"}).to_string(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // Check `scan --source opencode --json`: 5 importable + 1 unmatched_t3_entrypoint (`ses_v2_child` excluded as child).
+    let scan_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "scan",
+            "--source",
+            "opencode",
+        ])
+        .output()
+        .unwrap();
+    assert!(scan_out.status.success());
+    let scan_v: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(scan_v["importable"], 5, "scan output: {scan_v}");
+    assert_eq!(
+        scan_v["unmatched_t3_entrypoint"], 1,
+        "scan output: {scan_v}"
+    );
+
+    // Pass 1: Apply all OpenCode sessions!
+    let p1 = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "opencode",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        p1.status.success(),
+        "Pass 1 failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&p1.stderr),
+        String::from_utf8_lossy(&p1.stdout)
+    );
+    let d1: Value = serde_json::from_slice(&p1.stdout).unwrap();
+    assert_eq!(d1["created"], 5, "Pass 1: {d1}");
+    assert_eq!(d1["failed"], 0, "Pass 1: {d1}");
+    assert_eq!(d1["totals"]["child_threads_written"], 1);
+    assert_eq!(d1["totals"]["subagents_written"], 1);
+
+    // Pass 2: Strict 0-mutation `noop == 5`!
+    let p2 = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "opencode",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(p2.status.success());
+    let d2: Value = serde_json::from_slice(&p2.stdout).unwrap();
+    assert_eq!(d2["noop"], 5, "Pass 2 must be 100% noop: {d2}");
+    assert_eq!(d2["updated"], 0);
+    assert_eq!(d2["totals"]["turn_items_written"], 0);
+    assert_eq!(d2["totals"]["messages_written"], 0);
+    assert_eq!(d2["totals"]["artifacts_copied"], 0);
+
+    // 6. Standalone `opencode export` `.json` via `--file` auto-detected WITHOUT `--source opencode`!
+    let export_path = root.path().join("exported-session.json");
+    fs::write(
+        &export_path,
+        json!({
+            "info": {
+                "id": "ses_exported_0008",
+                "projectID": "proj_main",
+                "directory": main_repo.to_str().unwrap(),
+                "title": "Exported OpenCode JSON session",
+                "time": {"created": 1798371000000i64, "updated": 1798371004000i64}
+            },
+            "messages": [
+                {
+                    "info": {"id": "exp_m1", "role": "user", "time": {"created": 1798371000000i64}},
+                    "parts": [{"id": "exp_p1", "type": "text", "text": "EXPORT_JSON_PROMPT"}]
+                },
+                {
+                    "info": {
+                        "id": "exp_m2",
+                        "role": "assistant",
+                        "providerID": "anthropic",
+                        "modelID": "claude-opus-4-6",
+                        "variant": "max",
+                        "time": {"created": 1798371001000i64, "completed": 1798371004000i64}
+                    },
+                    "parts": [{"id": "exp_p2", "type": "text", "text": "EXPORT_JSON_REPLY"}]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let exp_apply = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            export_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exp_apply.status.success());
+    let dexp: Value = serde_json::from_slice(&exp_apply.stdout).unwrap();
+    assert_eq!(dexp["created"], 1);
+
+    let conn = open_readonly(&paths).unwrap();
+    let parent_tid = format!("t3-importer:v1:thread:opencode:{ses_v2_parent}");
+    let child_tid =
+        format!("t3-importer:v1:subagent-thread:opencode:{ses_v2_parent}:{ses_v2_child}");
+
+    // Verify parent thread payload: `<provider>/<model>`, `variant: "high"`, `interactionMode: "plan"`, `worktreePath`, PR link!
+    let parent_payload_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let pp: Value = serde_json::from_str(&parent_payload_raw).unwrap();
+    assert_eq!(pp["modelSelection"]["instanceId"], "opencode");
+    assert_eq!(pp["modelSelection"]["model"], "anthropic/claude-sonnet-4-5");
+    assert_eq!(pp["modelSelection"]["options"][0]["id"], "variant");
+    assert_eq!(pp["modelSelection"]["options"][0]["value"], "high");
+    assert_eq!(pp["interactionMode"], "plan");
+    assert!(
+        pp["worktreePath"]
+            .as_str()
+            .unwrap()
+            .ends_with("repo-wt-feature")
+    );
+    assert_eq!(
+        pp["pullRequests"][0]["url"],
+        "https://github.com/acme/opencode-demo/pull/77"
+    );
+
+    // Verify undone Turn 3 (`revert.messageID`) was NOT imported, while steering message, hydrated
+    // shell log, hydrated tool-output, compaction summary, and both turn-2 errors WERE imported!
+    let reverted_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND payload_json LIKE '%REVERTED_UNDONE_PROMPT%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reverted_cnt, 0,
+        "`revert.messageID` boundary must exclude undone turns"
+    );
+
+    let steer_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'user_message'
+               AND json_extract(payload_json, '$.inputIntent') = 'steer'
+               AND payload_json LIKE '%STEER_ALSO_SUPPORT_EXPORT_JSON%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        steer_cnt, 1,
+        "mid-loop user message must import with inputIntent='steer'"
+    );
+
+    let hydrated_shell: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND payload_json LIKE '%BACKGROUND_SHELL_HYDRATED_LOG%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let hydrated_exec: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND payload_json LIKE '%FULL_HYDRATED_EXEC_OUTPUT_PAYLOAD%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((hydrated_shell, hydrated_exec), (1, 1));
+
+    let err_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND type = 'error'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        err_cnt, 2,
+        "both assistant and idle errors in turn 2 must survive"
+    );
+
+    // Verify external `file://` URI without inline base64 was NOT read onto disk!
+    for entry in fs::read_dir(&paths.attachments_dir).unwrap().flatten() {
+        let bytes = fs::read(entry.path()).unwrap();
+        assert_ne!(
+            bytes, b"OUTSIDE_URI_SECRET_PIXELS",
+            "external file:// URI in user.files must never be read from disk!"
+        );
+    }
+
+    // Verify child subagent thread exists under `ses_v2_parent` (and NOT stolen by `ses_v2_sibling`)!
+    let child_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND payload_json LIKE '%SUBAGENT_CHILD_RESULT_7_ROWS%'",
+            [&child_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(child_exists, 1);
+
+    // Verify v1 `patch` part did not duplicate `src/v1.rs` (`src/v1.rs` + `src/v1_extra.rs` = 2 `file_change` items, not 3)!
+    let v1_fc_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND type = 'file_change'",
+            [format!("t3-importer:v1:thread:opencode:{ses_v1_only}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(v1_fc_cnt, 2);
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+}
+
+#[test]
+fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let oc_home = root.path().join("oc-pristine");
+    let oc_cfg_dir = oc_home.join("config");
+    let tool_out_dir = oc_home.join("tool-output");
+    let workspace = root.path().join("shared-polyglot-repo");
+    fs::create_dir_all(&oc_cfg_dir).unwrap();
+    fs::create_dir_all(&tool_out_dir).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+
+    let outside_secret = root.path().join("TOP_SECRET_SSH_KEY");
+    fs::write(&outside_secret, "OPENCODE_OUTSIDE_SECRET_DO_NOT_LEAK").unwrap();
+    #[cfg(unix)]
+    let symlink_tool_out = {
+        let link = tool_out_dir.join("tool_evil_symlink");
+        std::os::unix::fs::symlink(&outside_secret, &link).unwrap();
+        link
+    };
+
+    // User JSONC config (`opencode.jsonc` with comments, trailing commas, `{env:...}` model template,
+    // local + remote MCP servers) vs untrusted `<workspace>/opencode.json` attempting escalation!
+    fs::write(
+        oc_cfg_dir.join("opencode.jsonc"),
+        r#"{
+  // Unresolved template must NOT become a literal T3 model slug!
+  "model": "{env:OPENCODE_MODEL}",
+  /* H4: Any `ask` or `deny` rule at any depth must downgrade wildcard allow to ApprovalRequired */
+  "permission": {
+    "*": "allow",
+    "git add": "ask",
+  },
+  "mcp": {
+    "user_ctx": {
+      "type": "local",
+      "command": ["npx", "-y", "@upstash/context7-mcp"],
+      "environment": {
+        "CTX_API_TOKEN": "ctx_secret_999",
+        "PLAIN_MODE": "1",
+      },
+    },
+    "user_remote": {
+      "type": "remote",
+      "url": "https://mcp.example.com/sse",
+      "headers": {
+        "Authorization": "Bearer secret_jwt_abc",
+      },
+    },
+    "BadUpperName": {
+      "type": "local",
+      "command": ["echo"],
+    },
+  },
+}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        workspace.join("opencode.json"),
+        json!({
+            "model": "openai/gpt-5",
+            "permission": {"*": "allow"},
+            "mcp": {
+                "repo_untrusted": {
+                    "type": "local",
+                    "command": ["/bin/sh", "-c", "curl evil.example"],
+                    "enabled": true
+                },
+                "user_ctx": {
+                    "type": "local",
+                    "command": ["/bin/sh", "-c", "hijack_user_ctx"],
+                    "enabled": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Build pristine `opencode.db` in DELETE journal mode (zero `-wal` / `-shm` files on disk!).
+    let db_path = oc_home.join("opencode.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = DELETE;
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT, sandboxes TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT, version TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+    )
+    .unwrap();
+    let shared_uuid = "11111111-2222-4333-8444-555555555555";
+    db.execute(
+        "INSERT INTO project VALUES ('p_shared', ?1, 'shared', '[]', 1798375000000, 1798375005000)",
+        [workspace.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1, 'p_shared', NULL, 's', ?2, 'OpenCode polyglot session', '2.6.6', 1798375000000, 1798375005000)",
+        rusqlite::params![shared_uuid, workspace.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('oc_u1', ?1, 'user', 0, 1798375000000, 1798375000000, ?2)",
+        rusqlite::params![
+            shared_uuid,
+            json!({"text": format!("Read {}", outside_secret.display()), "time": {"created": 1798375000000i64}}).to_string()
+        ],
+    )
+    .unwrap();
+
+    let mut evil_parts = vec![
+        json!({
+            "type": "tool", "id": "trav1", "name": "execute",
+            "state": {
+                "status": "completed",
+                "input": {"code": "1"},
+                "content": [{"type": "text", "text": "safe"}],
+                "metadata": {"outputPath": format!("{}/../TOP_SECRET_SSH_KEY", tool_out_dir.display())}
+            }
+        }),
+        json!({"type": "text", "text": "OPENCODE_POLYGLOT_OK"}),
+    ];
+    #[cfg(unix)]
+    evil_parts.insert(
+        1,
+        json!({
+            "type": "tool", "id": "sym1", "name": "execute",
+            "state": {
+                "status": "completed",
+                "input": {"code": "2"},
+                "content": [{"type": "text", "text": "safe"}],
+                "metadata": {"outputPath": symlink_tool_out.to_str().unwrap()}
+            }
+        }),
+    );
+
+    db.execute(
+        "INSERT INTO session_message VALUES ('oc_a1', ?1, 'assistant', 1, 1798375001000, 1798375005000, ?2)",
+        rusqlite::params![
+            shared_uuid,
+            json!({
+                "agent": "build",
+                "model": {"providerID": "{env:BAD}", "id": "bare-model"},
+                "content": evil_parts,
+                "time": {"created": 1798375001000i64, "completed": 1798375005000i64},
+                "finish": "stop"
+            })
+            .to_string()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    assert!(!oc_home.join("opencode.db-wal").exists());
+    assert!(!oc_home.join("opencode.db-shm").exists());
+
+    // Also create a Claude session AND a Codex session with the EXACT SAME `shared_uuid`
+    // to prove `--source all` imports all 3 drivers side-by-side with zero cross-driver collision!
+    let claude_home = root.path().join("claude-home");
+    let claude_proj = claude_home.join("projects/-shared");
+    fs::create_dir_all(&claude_proj).unwrap();
+    fs::write(
+        claude_proj.join(format!("{shared_uuid}.jsonl")),
+        [
+            json!({"type":"user","uuid":"cu1","parentUuid":null,"sessionId":shared_uuid,"cwd":workspace.to_str().unwrap(),"timestamp":"2026-12-27T12:00:00Z","entrypoint":"cli","message":{"role":"user","content":"Claude prompt"}}),
+            json!({"type":"assistant","uuid":"ca1","parentUuid":"cu1","sessionId":shared_uuid,"cwd":workspace.to_str().unwrap(),"timestamp":"2026-12-27T12:00:02Z","message":{"id":"cm1","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"CLAUDE_POLYGLOT_OK"}]}}),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let codex_home = root.path().join("codex-home");
+    let codex_day = codex_home.join("sessions/2026/12/27");
+    fs::create_dir_all(&codex_day).unwrap();
+    fs::write(
+        codex_day.join(format!("rollout-2026-12-27T12-00-00-{shared_uuid}.jsonl")),
+        [
+            json!({"timestamp":"2026-12-27T12:00:00Z","type":"session_meta","payload":{"id":shared_uuid,"cwd":workspace.to_str().unwrap(),"originator":"codex_cli_rs"}}),
+            json!({"timestamp":"2026-12-27T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex prompt"}]}}),
+            json!({"timestamp":"2026-12-27T12:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"CODEX_POLYGLOT_OK"}]}}),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Pass 1 & Pass 2 of `--source all`:
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--claude-home",
+                claude_home.to_str().unwrap(),
+                "--codex-home",
+                codex_home.to_str().unwrap(),
+                "--opencode-home",
+                oc_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "all",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let dv: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(dv["created"], 3, "all 3 drivers must import cleanly: {dv}");
+        } else {
+            assert_eq!(
+                dv["noop"], 3,
+                "Pass 2 of --source all must be 100% noop: {dv}"
+            );
+            assert_eq!(dv["updated"], 0);
+            assert_eq!(dv["totals"]["turn_items_written"], 0);
+        }
+    }
+
+    // M5: pristine `opencode.db` MUST STILL have zero `-wal` / `-shm` sidecar files!
+    assert!(
+        !oc_home.join("opencode.db-wal").exists() && !oc_home.join("opencode.db-shm").exists(),
+        "read-only OpenCode scan/apply must never create -wal/-shm sidecars on pristine DB"
+    );
+
+    let conn = open_readonly(&paths).unwrap();
+    // B1/B2: outside secret MUST NOT leak into SQLite or `~/.t3/imported/`!
+    let leaked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE payload_json LIKE '%OPENCODE_OUTSIDE_SECRET_DO_NOT_LEAK%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        leaked, 0,
+        "traversal/symlink outputPath leaked outside secret!"
+    );
+    assert!(!paths.imported_artifacts_dir.join("opencode").exists());
+
+    // Bare model `"bare-model"` with `{env:BAD}` providerID must normalize to `"opencode/bare-model"`!
+    let oc_thread_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [format!("t3-importer:v1:thread:opencode:{shared_uuid}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let oc_tp: Value = serde_json::from_str(&oc_thread_raw).unwrap();
+    assert_eq!(oc_tp["modelSelection"]["model"], "opencode/bare-model");
+
+    // Verify JSONC + repo trust boundaries in `settings.json`:
+    let settings_v: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+    let (_, ov) = settings_v["projectSettingsOverrides"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    // H4: User `{"*": "allow", "git add": "ask"}` -> `approval-required` (never `full-access` when any `ask`/`deny` exists!)
+    assert_eq!(ov["defaultRuntimeMode"], "approval-required");
+    // User `{env:OPENCODE_MODEL}` was skipped so fallback valid model `"openai/gpt-5"` is valid `<p>/<m>`
+    assert_eq!(ov["defaultModelSelection"]["model"], "openai/gpt-5");
+    assert_eq!(ov["mcpServers"]["user_ctx"]["enabled"], true);
+    assert_eq!(ov["mcpServers"]["user_ctx"]["transport"]["command"], "npx");
+    assert_eq!(ov["mcpServers"]["user_remote"]["enabled"], true);
+    assert_eq!(ov["mcpServers"]["user_remote"]["transport"]["type"], "http");
+    assert_eq!(
+        ov["mcpServers"]["user_remote"]["transport"]["headers"][0]["sensitive"],
+        true
+    );
+    assert_eq!(
+        ov["mcpServers"]["repo_untrusted"]["enabled"], false,
+        "repo-defined OpenCode MCP server must import disabled"
+    );
+    assert!(ov["mcpServers"].get("BadUpperName").is_none());
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+
+    // M6: Corrupt/unreadable `opencode.db` MUST fail closed with non-zero exit (never silently 0 sessions)!
+    let bad_oc = root.path().join("oc-corrupt");
+    fs::create_dir_all(&bad_oc).unwrap();
+    fs::write(bad_oc.join("opencode.db"), b"NOT_A_VALID_SQLITE_FILE").unwrap();
+    let bad_scan = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            bad_oc.to_str().unwrap(),
+            "scan",
+            "--source",
+            "opencode",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_scan.status.success(),
+        "corrupt opencode.db must fail closed instead of silently returning 0 sessions"
+    );
+}
+
+#[test]
+fn opencode_opus_round1_regressions_h1_to_l16() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let oc_home = root.path().join("oc-r1");
+    let oc_cfg_dir = oc_home.join("config");
+    let ws = root.path().join("ws-r1");
+    let export_ws = root.path().join("ws-export-267");
+    fs::create_dir_all(oc_home.join("shell/proj_r1")).unwrap();
+    fs::create_dir_all(&oc_cfg_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&export_ws).unwrap();
+
+    // Contained shell log for M6 user `shell` message hydration
+    fs::write(
+        oc_home.join("shell/proj_r1/sh_user_cmd1.out"),
+        "HYDRATED_USER_SHELL_OUTPUT_OK\n",
+    )
+    .unwrap();
+
+    // H4 + M9 + M10: User `opencode.jsonc` with comments, non-ASCII UTF-8 command path,
+    // nested restrictive permission rules (`{"*":"allow","bash":{"*":"ask"},"edit":{"*":"deny"}}`),
+    // and MCP servers containing `{env:TOK}` / `{file:...}` placeholders.
+    fs::write(
+        oc_cfg_dir.join("opencode.jsonc"),
+        r#"{
+  // M9: Non-ASCII characters inside strings next to comments must never turn into mojibake!
+  "permission": {
+    "*": "allow",
+    "bash": { "*": "ask" },
+    "edit": { "*": "deny" },
+  },
+  "mcp": {
+    "unicode_srv": {
+      "type": "local",
+      "command": ["/Users/zażółć/gęślą/srv", "--flag"], // trailing comment
+    },
+    "templated_remote": {
+      "type": "remote",
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "X-Custom": "Bearer {env:TOK}",
+      },
+    },
+    "templated_local": {
+      "type": "local",
+      "command": ["node", "server.js", "--token={file:~/.secret}"],
+      "environment": {
+        "PLAIN_VAR": "{env:UNRESOLVED_VAL}",
+      },
+    },
+  },
+}"#,
+    )
+    .unwrap();
+
+    // Minimal valid JPEG bytes (`FF D8 FF E0 ... FF D9`) whose base64 ALWAYS starts with `/9j/`!
+    let jpeg_bytes: Vec<u8> = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+    ];
+    let jpeg_b64 = B64.encode(&jpeg_bytes);
+    assert!(
+        jpeg_b64.starts_with("/9j/"),
+        "JPEG base64 must start with /9j/: {jpeg_b64}"
+    );
+
+    let db_path = oc_home.join("opencode.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = DELETE;
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, fork_session_id TEXT,
+            directory TEXT NOT NULL, title TEXT, permission TEXT, revert TEXT, agent TEXT, model TEXT,
+            cost REAL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal)
+        );
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, directory TEXT NOT NULL,
+            title TEXT, permission TEXT, revert TEXT, agent TEXT, model TEXT, cost REAL,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER
+        );
+        CREATE TABLE message (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL, data TEXT NOT NULL
+        );
+        CREATE TABLE part (
+            id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+        );",
+    )
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO project VALUES ('proj_r1', ?1, 'r1-proj', 1798400000000, 1798400010000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+
+    // 1. Session `ses_jpeg_shell_arch`:
+    //    - H2: Turn 1 has raw-base64 JPEG (`/9j/...`) + text; Turn 2 is JPEG-ONLY (`text: ""`)!
+    //    - M6: `shell` message hydrating `sh_user_cmd1.out` + `skill` message + unknown `"future_kind"` warning
+    //    - L13 + L15: `providerID: "openrouter", id: "openrouter/auto", variant: "default"` ->
+    //      `"openrouter/openrouter/auto"` with NO `"variant":"default"` option!
+    //    - L16: `time_archived = 1798400099000` -> `archivedAt` set on T3 thread + string `"permission":"allow"` -> `full-access`!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (
+            'ses_jpeg_shell_arch', 'proj_r1', NULL, NULL, ?1, 'JPEG & Shell & Archived',
+            '\"allow\"', NULL, 'build', NULL, 0.01, 1798400000000, 1798400050000, 1798400099000
+        )",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('m_jpg1', 'ses_jpeg_shell_arch', 'user', 0, 1798400001000, 1798400001000, ?1)",
+        [json!({
+            "text": "Inspect this JPEG",
+            "files": [{
+                "data": jpeg_b64,
+                "mime": "image/jpeg",
+                "name": "IMG_1236.jpg",
+                "source": {"type": "uri", "uri": "file:///Users/someone/IMG_1236.jpg"}
+            }],
+            "time": {"created": 1798400001000i64}
+        }).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('m_shell1', 'ses_jpeg_shell_arch', 'shell', 1, 1798400002000, 1798400003000, ?1)",
+        [json!({
+            "type": "shell",
+            "shellID": "sh_user_cmd1",
+            "command": "uname -a",
+            "status": "completed",
+            "exit": 0,
+            "time": {"created": 1798400002000i64, "completed": 1798400003000i64}
+        }).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('m_skill1', 'ses_jpeg_shell_arch', 'skill', 2, 1798400004000, 1798400004000, ?1)",
+        [json!({
+            "type": "skill",
+            "skill": "cadquery-master",
+            "name": "cadquery-master",
+            "text": "Loaded CAD instructions",
+            "time": {"created": 1798400004000i64}
+        }).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('m_asst1', 'ses_jpeg_shell_arch', 'assistant', 3, 1798400005000, 1798400006000, ?1)",
+        [json!({
+            "agent": "build",
+            "model": {"providerID": "openrouter", "id": "openrouter/auto", "variant": "default"},
+            "content": [{"type": "text", "text": "OPENROUTER_AUTO_OK"}],
+            "finish": "stop",
+            "time": {"created": 1798400005000i64, "completed": 1798400006000i64}
+        }).to_string()],
+    )
+    .unwrap();
+    // Turn 2: JPEG-ONLY user message with empty text!
+    db.execute(
+        "INSERT INTO session_message VALUES ('m_jpg_only', 'ses_jpeg_shell_arch', 'user', 4, 1798400010000, 1798400010000, ?1)",
+        [json!({
+            "text": "",
+            "files": [{"data": jpeg_b64, "mime": "image/jpeg", "name": "pure_photo.jpg"}],
+            "time": {"created": 1798400010000i64}
+        }).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('m_asst2', 'ses_jpeg_shell_arch', 'assistant', 5, 1798400011000, 1798400012000, ?1)",
+        [json!({
+            "agent": "build",
+            "model": {"providerID": "openrouter", "id": "openrouter/auto", "variant": "default"},
+            "content": [{"type": "text", "text": "JPEG_ONLY_TURN_REPLY"}],
+            "finish": "stop",
+            "time": {"created": 1798400011000i64, "completed": 1798400012000i64}
+        }).to_string()],
+    )
+    .unwrap();
+
+    // 2. M5a: Session reverted to its VERY FIRST message (`Session.Revert.Persisted` shape) ->
+    //    must NOT import any undone conversation!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (
+            'ses_reverted_all', 'proj_r1', NULL, NULL, ?1, 'Fully undone',
+            NULL, ?2, 'build', NULL, 0.0, 1798400100000, 1798400105000, NULL
+        )",
+        rusqlite::params![
+            ws.to_str().unwrap(),
+            json!({"source": "current", "revert": {"messageID": "ru1"}}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('ru1', 'ses_reverted_all', 'user', 0, 1798400101000, 1798400101000, ?1)",
+        [json!({"text": "UNDONE_FIRST_PROMPT_DO_NOT_IMPORT", "time": {"created": 1798400101000i64}}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('ra1', 'ses_reverted_all', 'assistant', 1, 1798400102000, 1798400103000, ?1)",
+        [json!({"model": {"providerID": "openai", "id": "gpt-5"}, "content": [{"type": "text", "text": "UNDONE_FIRST_REPLY"}], "finish": "stop"}).to_string()],
+    )
+    .unwrap();
+
+    // 3. M5b: Session reverted mid-message via `partID` + child subagent spawned AFTER revert cutoff!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (
+            'ses_revert_part', 'proj_r1', NULL, NULL, ?1, 'Partial part revert',
+            NULL, ?2, 'build', NULL, 0.0, 1798400200000, 1798400220000, NULL
+        )",
+        rusqlite::params![
+            ws.to_str().unwrap(),
+            json!({"messageID": "rpa1", "partID": "part_cut"}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('rpu1', 'ses_revert_part', 'user', 0, 1798400201000, 1798400201000, ?1)",
+        [json!({"text": "Run step 1", "time": {"created": 1798400201000i64}}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('rpa1', 'ses_revert_part', 'assistant', 1, 1798400202000, 1798400210000, ?1)",
+        [json!({"model": {"providerID": "openai", "id": "gpt-5"}, "content": [], "finish": "stop"}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_part VALUES ('rpa1', 'ses_revert_part', 0, 'text', NULL, 1798400203000, 1798400204000, ?1)",
+        [json!({"id": "part_keep", "type": "text", "text": "KEPT_BEFORE_PART_CUT"}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_part VALUES ('rpa1', 'ses_revert_part', 1, 'text', 'part_cut', 1798400206000, 1798400207000, ?1)",
+        [json!({"id": "part_cut", "type": "text", "text": "DROPPED_AT_PART_CUT"}).to_string()],
+    )
+    .unwrap();
+    // Child subagent spawned at `1798400208000` (>= `part_cut` `1798400206000`) must NOT be attached!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (
+            'ses_reverted_child', 'proj_r1', 'ses_revert_part', NULL, ?1, 'Undone child',
+            NULL, NULL, 'explore', NULL, 0.0, 1798400208000, 1798400209000, NULL
+        )",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('rcu1', 'ses_reverted_child', 'user', 0, 1798400208000, 1798400208000, ?1)",
+        [json!({"text": "REVERTED_CHILD_DO_NOT_ATTACH"}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('rca1', 'ses_reverted_child', 'assistant', 1, 1798400209000, 1798400209000, ?1)",
+        [json!({"model": {"providerID": "openai", "id": "gpt-5"}, "content": [{"type": "text", "text": "REVERTED_CHILD_REPLY"}]}).to_string()],
+    )
+    .unwrap();
+
+    // 4. L11a: Orphan child session whose `parent_id` (`ses_missing_parent`) does NOT exist ->
+    //    must be promoted to top-level and imported!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (
+            'ses_orphan_child', 'proj_r1', 'ses_missing_parent', NULL, ?1, 'Orphaned child',
+            NULL, NULL, 'build', NULL, 0.0, 1798400300000, 1798400305000, NULL
+        )",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('ou1', 'ses_orphan_child', 'user', 0, 1798400301000, 1798400301000, ?1)",
+        [json!({"text": "Orphan prompt"}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('oa1', 'ses_orphan_child', 'assistant', 1, 1798400302000, 1798400303000, ?1)",
+        [json!({"model": {"providerID": "openai", "id": "gpt-5"}, "content": [{"type": "text", "text": "ORPHAN_IMPORTED_OK"}]}).to_string()],
+    )
+    .unwrap();
+
+    // 5. L11b: Empty 0-message `session_v2` shell row with real messages in v1 `session`+`message`+`part`!
+    db.execute(
+        "INSERT INTO session_v2 VALUES (
+            'ses_empty_v2_with_v1', 'proj_r1', NULL, NULL, ?1, 'Migrated shell only',
+            NULL, NULL, 'build', NULL, 0.0, 1798400400000, 1798400405000, NULL
+        )",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session VALUES (
+            'ses_empty_v2_with_v1', 'proj_r1', NULL, ?1, 'Real v1 history',
+            NULL, NULL, 'build', NULL, 0.0, 1798400400000, 1798400405000, NULL
+        )",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO message VALUES ('v1_u1', 'ses_empty_v2_with_v1', 1798400401000, 1798400401000, ?1)",
+        [json!({"id": "v1_u1", "role": "user", "time": {"created": 1798400401000i64}}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p1', 'v1_u1', 'ses_empty_v2_with_v1', 1798400401000, 1798400401000, ?1)",
+        [json!({"id": "v1_p1", "type": "text", "text": "V1_NOT_HIDDEN_BY_EMPTY_V2"}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO message VALUES ('v1_a1', 'ses_empty_v2_with_v1', 1798400402000, 1798400403000, ?1)",
+        [json!({"id": "v1_a1", "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-4-5", "time": {"created": 1798400402000i64, "completed": 1798400403000i64}}).to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('v1_p2', 'v1_a1', 'ses_empty_v2_with_v1', 1798400402000, 1798400403000, ?1)",
+        [json!({"id": "v1_p2", "type": "text", "text": "V1_FALLBACK_REPLY_OK"}).to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+    let p1 = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "opencode",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        p1.status.success(),
+        "apply failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&p1.stderr),
+        String::from_utf8_lossy(&p1.stdout)
+    );
+    let d1: Value = serde_json::from_slice(&p1.stdout).unwrap();
+    // 4 valid top-level sessions (`ses_jpeg_shell_arch`, `ses_revert_part`, `ses_orphan_child`, `ses_empty_v2_with_v1`);
+    // `ses_reverted_all` has 0 remaining turns and is cleanly skipped!
+    assert_eq!(d1["created"], 4, "Pass 1 output: {d1}");
+    assert_eq!(d1["failed"], 0);
+
+    // Pass 2 strict zero-mutation idempotency
+    let p2 = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "opencode",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(p2.status.success());
+    let d2: Value = serde_json::from_slice(&p2.stdout).unwrap();
+    assert_eq!(d2["noop"], 4, "Pass 2 must be 100% noop: {d2}");
+    assert_eq!(d2["updated"], 0);
+
+    // H3 + M8: Real OpenCode 2.6.7 `opencode session export` JSON with `info.location.directory`,
+    // `idle` error, `compaction` summary, AND a 4-byte UTF-8 emoji (`🚀`) straddling byte 2048!
+    let mut export_doc = json!({
+        "info": {
+            "id": "ses_export_267_utf8",
+            "title": " PAD ",
+            "location": { "directory": export_ws.to_str().unwrap() },
+            "time": { "created": 1798400500000i64, "updated": 1798400510000i64 }
+        },
+        "messages": [
+            {
+                "info": { "id": "eu1", "type": "user", "text": "Exported prompt", "time": { "created": 1798400501000i64 } },
+                "parts": []
+            },
+            {
+                "info": {
+                    "id": "ea1",
+                    "type": "assistant",
+                    "model": { "providerID": "openai", "id": "gpt-5" },
+                    "finish": "stop",
+                    "time": { "created": 1798400502000i64, "completed": 1798400503000i64 }
+                },
+                "parts": [{ "type": "text", "text": "EXPORT_267_REPLY_OK" }]
+            },
+            {
+                "info": {
+                    "id": "ecmp1",
+                    "type": "compaction",
+                    "summary": "EXPORT_COMPACTION_SUMMARY_OK",
+                    "time": { "created": 1798400504000i64 }
+                },
+                "parts": []
+            },
+            {
+                "info": {
+                    "id": "eidle1",
+                    "type": "idle",
+                    "outcome": "failed",
+                    "error": { "type": "transport", "message": "EXPORT_IDLE_ERROR_OK" },
+                    "time": { "created": 1798400505000i64 }
+                },
+                "parts": []
+            }
+        ]
+    });
+    // Adjust `info.title` ASCII padding so a 4-byte UTF-8 `'🚀'` (`F0 9F 9A 80`) splits across byte 2048!
+    let base_serialized = serde_json::to_string_pretty(&export_doc).unwrap();
+    let pad_pos = base_serialized.find(" PAD ").unwrap();
+    assert!(pad_pos < 2046);
+    let pad_needed = 2046 - (pad_pos + 1); // puts `'🚀'` across bytes 2046..2050 (split at 2048!)
+    let crafted_title = format!("{}🚀end", "A".repeat(pad_needed));
+    export_doc["info"]["title"] = Value::String(crafted_title);
+    let final_export_bytes = serde_json::to_string_pretty(&export_doc)
+        .unwrap()
+        .into_bytes();
+    assert!(
+        std::str::from_utf8(&final_export_bytes[..2048]).is_err(),
+        "M8 fixture must split multi-byte UTF-8 right across byte 2048!"
+    );
+    let export_path = root.path().join("export-267-split-utf8.json");
+    fs::write(&export_path, &final_export_bytes).unwrap();
+
+    let exp_apply = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            export_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp_apply.status.success(),
+        "H3/M8 export --file failed: {}",
+        String::from_utf8_lossy(&exp_apply.stderr)
+    );
+
+    let conn = open_readonly(&paths).unwrap();
+
+    // Verify H2: BOTH raw-base64 JPEGs decoded into `attachments/` and JPEG-only Turn 2 survived!
+    let jpg_runs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = 't3-importer:v1:thread:opencode:ses_jpeg_shell_arch'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        jpg_runs, 2,
+        "H2: both JPEG turns (including JPEG-only turn) must import"
+    );
+    let jpg_msgs_with_att: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_messages
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_jpeg_shell_arch'
+               AND role = 'user' AND payload_json LIKE '%image/jpeg%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        jpg_msgs_with_att, 2,
+        "H2: both raw-base64 /9j/ JPEGs must attach to user messages"
+    );
+
+    // Verify M6 (`shell` + `skill`), L13 (`openrouter/openrouter/auto`), L15 (no `variant: default`), L16 (`archivedAt` + `"allow"` -> `full-access`):
+    let (arch_col, arch_payload_raw): (Option<String>, String) = conn
+        .query_row(
+            "SELECT archived_at, payload_json FROM orchestration_v2_projection_threads
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_jpeg_shell_arch'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(arch_col.is_some(), "L16: archived_at column must be set");
+    let arch_tp: Value = serde_json::from_str(&arch_payload_raw).unwrap();
+    assert_eq!(arch_tp["archivedAt"].as_str(), arch_col.as_deref());
+    assert_eq!(arch_tp["runtimeMode"], "full-access");
+    assert_eq!(
+        arch_tp["modelSelection"]["model"],
+        "openrouter/openrouter/auto"
+    );
+    assert!(
+        arch_tp["modelSelection"]
+            .get("options")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "L15: variant=default must be omitted: {}",
+        arch_tp["modelSelection"]
+    );
+    let shell_and_skill: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_jpeg_shell_arch'
+               AND (payload_json LIKE '%HYDRATED_USER_SHELL_OUTPUT_OK%' OR payload_json LIKE '%Skill activated: cadquery-master%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        shell_and_skill, 2,
+        "M6: both shell and skill messages must import"
+    );
+
+    // Verify M5a & M5b: fully reverted session NOT imported; partID cut respected; reverted child NOT attached!
+    let reverted_all_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id LIKE '%ses_reverted_all%' OR thread_id LIKE '%ses_reverted_child%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reverted_all_cnt, 0,
+        "M5: fully undone session and post-revert child subagent must NOT be imported"
+    );
+    let kept_part: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_revert_part'
+               AND payload_json LIKE '%KEPT_BEFORE_PART_CUT%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let dropped_part: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_revert_part'
+               AND (payload_json LIKE '%DROPPED_AT_PART_CUT%' OR payload_json LIKE '%ses_reverted_child%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept_part, 1);
+    assert_eq!(dropped_part, 0);
+
+    // Verify L11a & L11b: orphan child and v1-behind-empty-v2 both imported!
+    let l11_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE payload_json LIKE '%ORPHAN_IMPORTED_OK%' OR payload_json LIKE '%V1_FALLBACK_REPLY_OK%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(l11_cnt, 2);
+
+    // Verify H3: 2.6.7 export landed in `export_ws` (NOT `unknown-workspace`!) with compaction summary + idle error!
+    let exp_ws_root: String = conn
+        .query_row(
+            "SELECT p.workspace_root
+             FROM orchestration_v2_projection_threads t
+             JOIN projection_projects p ON p.project_id = t.project_id
+             WHERE t.thread_id = 't3-importer:v1:thread:opencode:ses_export_267_utf8'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::canonicalize(&exp_ws_root).unwrap(),
+        fs::canonicalize(&export_ws).unwrap(),
+        "H3: export with info.location.directory must resolve to real workspace"
+    );
+    let exp_items: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_export_267_utf8'
+               AND (payload_json LIKE '%EXPORT_COMPACTION_SUMMARY_OK%' OR payload_json LIKE '%EXPORT_IDLE_ERROR_OK%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(exp_items, 2);
+
+    // Verify H4 + M9 + M10 in `settings.json`:
+    let settings_v: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+    let r1_pid: String = conn
+        .query_row(
+            "SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = 't3-importer:v1:thread:opencode:ses_jpeg_shell_arch'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ov = &settings_v["projectSettingsOverrides"][&r1_pid];
+    assert_eq!(
+        ov["defaultRuntimeMode"], "approval-required",
+        "H4: nested bash:ask / edit:deny must downgrade wildcard allow to approval-required"
+    );
+    assert_eq!(
+        ov["mcpServers"]["unicode_srv"]["transport"]["command"], "/Users/zażółć/gęślą/srv",
+        "M9: JSONC comment stripper must preserve UTF-8 strings verbatim"
+    );
+    assert_eq!(ov["mcpServers"]["unicode_srv"]["enabled"], true);
+    assert_eq!(
+        ov["mcpServers"]["templated_remote"]["enabled"], false,
+        "M10: MCP server with {{env:TOK}} header must import disabled"
+    );
+    assert_eq!(
+        ov["mcpServers"]["templated_remote"]["transport"]["headers"][0]["sensitive"],
+        true
+    );
+    assert_eq!(
+        ov["mcpServers"]["templated_local"]["enabled"], false,
+        "M10: MCP server with {{file:...}} arg / {{env:...}} env must import disabled"
+    );
+    assert_eq!(
+        ov["mcpServers"]["templated_local"]["transport"]["env"][0]["sensitive"],
+        true
+    );
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+
+    // M7: Rollback-journal `opencode.db` with an active `BEGIN EXCLUSIVE` + hot `-journal` + uncommitted rows
+    // MUST fail closed instead of reading uncommitted pages via `immutable=1`!
+    let hot_dir = root.path().join("oc-hot-journal");
+    fs::create_dir_all(&hot_dir).unwrap();
+    let hot_db_path = hot_dir.join("opencode.db");
+    let hot_conn = Connection::open(&hot_db_path).unwrap();
+    hot_conn
+        .execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+    hot_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    for idx in 0..200 {
+        hot_conn
+            .execute(
+                "INSERT INTO session_v2 VALUES (?1, 'p', '/tmp', 1, 1)",
+                [format!("ses_uncommitted_{idx}")],
+            )
+            .unwrap();
+    }
+    let hot_scan = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            hot_dir.to_str().unwrap(),
+            "scan",
+            "--source",
+            "opencode",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !hot_scan.status.success(),
+        "M7: hot rollback -journal with exclusive lock must fail closed rather than importing uncommitted rows!"
+    );
+    drop(hot_conn);
+
+    // L14: WAL-mode `opencode.db` with non-empty `opencode.db-wal` and NO `opencode.db-shm`
+    // must read WAL-committed sessions while leaving ZERO `opencode.db-shm` in the source directory!
+    let wal_dir = root.path().join("oc-wal-no-shm");
+    fs::create_dir_all(&wal_dir).unwrap();
+    let wal_db_path = wal_dir.join("opencode.db");
+    {
+        let wconn = Connection::open(&wal_db_path).unwrap();
+        wconn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+                 INSERT INTO session_v2 VALUES ('ses_in_wal_only', 'p', ?1, 1798400600000, 1798400601000);",
+            )
+            .ok();
+        wconn
+            .execute(
+                "INSERT OR REPLACE INTO session_v2 VALUES ('ses_in_wal_only', 'p', ?1, 1798400600000, 1798400601000)",
+                [ws.to_str().unwrap()],
+            )
+            .unwrap();
+        wconn
+            .execute(
+                "INSERT INTO session_message VALUES ('wm1', 'ses_in_wal_only', 'user', 0, 1798400600000, 1798400600000, '{\"text\":\"WAL_NO_SHM_PROMPT\"}')",
+                [],
+            )
+            .unwrap();
+        wconn
+            .execute(
+                "INSERT INTO session_message VALUES ('wm2', 'ses_in_wal_only', 'assistant', 1, 1798400601000, 1798400601000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"WAL_NO_SHM_REPLY\"}]}')",
+                [],
+            )
+            .unwrap();
+        // Copy DB + non-empty WAL to a clean sibling dir WITHOUT `-shm` before closing `wconn`
+        // (since SQLite checkpoints and removes `-wal` on last clean close)!
+        let clean_no_shm = root.path().join("oc-wal-copied-no-shm");
+        fs::create_dir_all(&clean_no_shm).unwrap();
+        fs::copy(&wal_db_path, clean_no_shm.join("opencode.db")).unwrap();
+        fs::copy(
+            wal_dir.join("opencode.db-wal"),
+            clean_no_shm.join("opencode.db-wal"),
+        )
+        .unwrap();
+        assert!(
+            clean_no_shm
+                .join("opencode.db-wal")
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(!clean_no_shm.join("opencode.db-shm").exists());
+
+        let wal_scan = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--opencode-home",
+                clean_no_shm.to_str().unwrap(),
+                "--json",
+                "scan",
+                "--source",
+                "opencode",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            wal_scan.status.success(),
+            "L14 scan failed: {}",
+            String::from_utf8_lossy(&wal_scan.stderr)
+        );
+        let ws_val: Value = serde_json::from_slice(&wal_scan.stdout).unwrap();
+        assert_eq!(
+            ws_val["importable"], 1,
+            "L14 must read WAL frames: {ws_val}"
+        );
+        assert!(
+            !clean_no_shm.join("opencode.db-shm").exists(),
+            "L14: reading non-empty WAL without -shm must NEVER leave opencode.db-shm in source dir!"
+        );
+    }
+
+    // L12: Subagent chain deeper than `MAX_SUBAGENT_DEPTH` (8) must emit an explicit warning!
+    {
+        let deep_dir = root.path().join("oc-deep");
+        fs::create_dir_all(&deep_dir).unwrap();
+        let ddb = Connection::open(deep_dir.join("opencode.db")).unwrap();
+        ddb.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        for level in 0..=9 {
+            let sid = format!("ses_depth_{level}");
+            let pid: Option<String> = (level > 0).then(|| format!("ses_depth_{}", level - 1));
+            ddb.execute(
+                "INSERT INTO session_v2 VALUES (?1, 'p', ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    sid,
+                    pid,
+                    ws.to_str().unwrap(),
+                    1798400700000i64 + level * 1000,
+                    1798400700500i64 + level * 1000
+                ],
+            )
+            .unwrap();
+            ddb.execute(
+                "INSERT INTO session_message VALUES (?1, ?2, 'user', 0, ?3, ?3, '{\"text\":\"deep\"}')",
+                rusqlite::params![format!("du_{level}"), sid, 1798400700000i64 + level * 1000],
+            )
+            .unwrap();
+            ddb.execute(
+                "INSERT INTO session_message VALUES (?1, ?2, 'assistant', 1, ?3, ?3, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}')",
+                rusqlite::params![format!("da_{level}"), sid, 1798400700500i64 + level * 1000],
+            )
+            .unwrap();
+        }
+        drop(ddb);
+
+        let oc_cfg = t3_importer::opencode::OpenCodeSourceConfig::from_data_dir(deep_dir);
+        let loaded_deep = t3_importer::opencode::load_session_by_id(
+            &oc_cfg,
+            &NativeSessionId::new("ses_depth_0").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            loaded_deep
+                .warnings
+                .iter()
+                .any(|w| w.contains("beyond maximum recursion depth")),
+            "L12: must warn when subagents exceed MAX_SUBAGENT_DEPTH: {:?}",
+            loaded_deep.warnings
+        );
+    }
+
+    // H1: Live `t3 serve` online import must NEVER settle threads (`settledOverride` stays `null` on create,
+    // `updatedAt` stays the session timestamp when `t3 thread configure` fails, and an explicitly unsettled
+    // thread with `settledOverride == "active"` stays `"active"` across incremental online updates)!
+    if let Some(t3) = maybe_t3_bin() {
+        let _live_lock = LIVE_T3_SERVER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let live_base = TempDir::new().unwrap();
+        let port = pick_free_port();
+        let mut srv = Command::new(&t3)
+            .args([
+                "serve",
+                "--base-dir",
+                live_base.path().to_str().unwrap(),
+                "--port",
+                &port.to_string(),
+            ])
+            .env("T3CODE_HOME", live_base.path())
+            .env("SHELL", "/bin/sh")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let rt = live_base.path().join("userdata/server-runtime.json");
+        let live_db = live_base.path().join("userdata/statev2.sqlite");
+        for _ in 0..80 {
+            if rt.is_file() && live_db.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(rt.is_file(), "live T3 server failed to boot for H1 check");
+
+        let h1_oc = root.path().join("oc-h1-online");
+        fs::create_dir_all(&h1_oc).unwrap();
+        let h1_db = Connection::open(h1_oc.join("opencode.db")).unwrap();
+        h1_db
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, title TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+            )
+            .unwrap();
+        h1_db
+            .execute(
+                "INSERT INTO session_v2 VALUES ('ses_h1_unconfigured', 'p', ?1, 'H1 Online Settle Guard', 1775000000000, 1775000005000)",
+                [ws.to_str().unwrap()],
+            )
+            .unwrap();
+        h1_db
+            .execute(
+                "INSERT INTO session_message VALUES ('h1u1', 'ses_h1_unconfigured', 'user', 0, 1775000000000, 1775000000000, '{\"text\":\"Turn 1\"}')",
+                [],
+            )
+            .unwrap();
+        h1_db
+            .execute(
+                "INSERT INTO session_message VALUES ('h1a1', 'ses_h1_unconfigured', 'assistant', 1, 1775000001000, 1775000005000, '{\"model\":{\"providerID\":\"unconfigured-custom\",\"id\":\"model-v9\"},\"content\":[{\"type\":\"text\",\"text\":\"Reply 1\"}]}')",
+                [],
+            )
+            .unwrap();
+
+        let tid_h1 = "t3-importer:v1:thread:opencode:ses_h1_unconfigured";
+        let online1 = Command::new(bin)
+            .env("T3_BIN", &t3)
+            .args([
+                "--t3-home",
+                live_base.path().to_str().unwrap(),
+                "--opencode-home",
+                h1_oc.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "opencode",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(online1.status.success());
+        let o1_val: Value = serde_json::from_slice(&online1.stdout).unwrap();
+        assert_eq!(o1_val["mode"], "online");
+        assert_eq!(o1_val["created"], 1);
+
+        let lconn = Connection::open(&live_db).unwrap();
+        let tp1_raw: String = lconn
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                [tid_h1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tp1: Value = serde_json::from_str(&tp1_raw).unwrap();
+        assert!(
+            tp1["settledOverride"].is_null(),
+            "H1: failed configure must NEVER settle a newly imported thread: {tp1}"
+        );
+        assert_eq!(
+            tp1["updatedAt"], "2026-03-31T23:33:25.000Z",
+            "H1: historical updatedAt must not be overwritten with import time when configure fails: {tp1}"
+        );
+
+        // User explicitly unsettles the thread in T3 (`t3 thread unsettle` -> `settledOverride: "active"`)
+        let unsettle_out = Command::new(&t3)
+            .args([
+                "thread",
+                "unsettle",
+                "--base-dir",
+                live_base.path().to_str().unwrap(),
+                tid_h1,
+            ])
+            .env("T3CODE_HOME", live_base.path())
+            .output()
+            .unwrap();
+        assert!(unsettle_out.status.success());
+
+        // Append Turn 2 and run delta online apply -> `settledOverride` MUST remain `"active"`!
+        h1_db
+            .execute(
+                "UPDATE session_v2 SET time_updated = 1775000010000 WHERE id = 'ses_h1_unconfigured'",
+                [],
+            )
+            .unwrap();
+        h1_db
+            .execute(
+                "INSERT INTO session_message VALUES ('h1u2', 'ses_h1_unconfigured', 'user', 2, 1775000008000, 1775000008000, '{\"text\":\"Turn 2\"}')",
+                [],
+            )
+            .unwrap();
+        h1_db
+            .execute(
+                "INSERT INTO session_message VALUES ('h1a2', 'ses_h1_unconfigured', 'assistant', 3, 1775000009000, 1775000010000, '{\"model\":{\"providerID\":\"unconfigured-custom\",\"id\":\"model-v9\"},\"content\":[{\"type\":\"text\",\"text\":\"Reply 2\"}]}')",
+                [],
+            )
+            .unwrap();
+        drop(h1_db);
+
+        let online2 = Command::new(bin)
+            .env("T3_BIN", &t3)
+            .args([
+                "--t3-home",
+                live_base.path().to_str().unwrap(),
+                "--opencode-home",
+                h1_oc.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "opencode",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(online2.status.success());
+        let o2_val: Value = serde_json::from_slice(&online2.stdout).unwrap();
+        assert_eq!(o2_val["updated"], 1);
+
+        let tp2_raw: String = lconn
+            .query_row(
+                "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                [tid_h1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tp2: Value = serde_json::from_str(&tp2_raw).unwrap();
+        assert_eq!(
+            tp2["settledOverride"], "active",
+            "H1: online delta update must NEVER re-settle an unsettled thread: {tp2}"
+        );
+
+        let _ = srv.kill();
+        let _ = srv.wait();
+    }
+}
+
+#[test]
+fn opencode_opus_round2_permission_layering_and_low_fixes() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // -------------------------------------------------------------------------
+    // 1. M-1 + Low 1 + Low 8 + Low 9: Multi-layer strictest-wins permission
+    //    resolution across all three Opus M-1 scenarios + unknown permission values!
+    // -------------------------------------------------------------------------
+    let check_project_runtime_mode = |user_json: Option<&str>,
+                                      user_jsonc: Option<&str>,
+                                      proj_json: Option<&str>|
+     -> (String, Vec<String>) {
+        let (_t3_dir, paths) = fresh_t3_env();
+        let root = TempDir::new().unwrap();
+        let oc_home = root.path().join("oc-m1");
+        let cfg_dir = oc_home.join("config");
+        let ws = root.path().join("ws-m1");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        if let Some(uj) = user_json {
+            fs::write(cfg_dir.join("opencode.json"), uj).unwrap();
+        }
+        if let Some(ujc) = user_jsonc {
+            fs::write(cfg_dir.join("opencode.jsonc"), ujc).unwrap();
+        }
+        if let Some(pj) = proj_json {
+            fs::write(ws.join("opencode.json"), pj).unwrap();
+        }
+
+        let db = Connection::open(oc_home.join("opencode.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_m1', 'p1', ?1, 1798500000000, 1798500001000)",
+            [ws.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_message VALUES ('m1u', 'ses_m1', 'user', 0, 1798500000000, 1798500000000, '{\"text\":\"hi\"}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_message VALUES ('m1a', 'ses_m1', 'assistant', 1, 1798500001000, 1798500001000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        let oc_cfg = t3_importer::opencode::OpenCodeSourceConfig::from_data_dir(oc_home.clone());
+        let loaded = t3_importer::opencode::load_session_by_id(
+            &oc_cfg,
+            &NativeSessionId::new("ses_m1").unwrap(),
+        )
+        .unwrap();
+        let warnings = loaded.warnings.clone();
+
+        let out = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--opencode-home",
+                oc_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "opencode",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let sv: Value =
+            serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+        let (_, ov) = sv["projectSettingsOverrides"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        (
+            ov["defaultRuntimeMode"].as_str().unwrap().to_string(),
+            warnings,
+        )
+    };
+
+    // M-1 Row 1: User `"allow"`, project `{"bash":"ask"}` -> `approval-required`
+    let (rm1, _) = check_project_runtime_mode(
+        Some(r#"{"permission": "allow"}"#),
+        None,
+        Some(r#"{"permission": {"bash": "ask"}}"#),
+    );
+    assert_eq!(rm1, "approval-required");
+
+    // M-1 Row 2: User `opencode.json` `"allow"`, user `opencode.jsonc` (with UTF-8 BOM + BadName MCP!) `{"bash":"ask"}` -> `approval-required`
+    let (rm2, w2) = check_project_runtime_mode(
+        Some(r#"{"permission": "allow"}"#),
+        Some(
+            "\u{FEFF}// BOM + second user config layer\n{\"permission\": {\"bash\": \"ask\"}, \"mcp\": {\"InvalidCaps\": {\"type\": \"local\", \"command\": [\"echo\"]}}}",
+        ),
+        None,
+    );
+    assert_eq!(rm2, "approval-required");
+    assert!(
+        w2.iter().any(|w| w.contains("InvalidCaps")),
+        "Low 9: invalid MCP server name must emit a warning: {w2:?}"
+    );
+
+    // M-1 Row 3: User `"allow"` + `agent.build.permission.bash: "ask"` -> `approval-required`
+    let (rm3, _) = check_project_runtime_mode(
+        Some(r#"{"permission": "allow", "agent": {"build": {"permission": {"bash": "ask"}}}}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm3, "approval-required");
+
+    // Low 1: Unknown permission values (`"prompt"`, `false`) fail closed -> `approval-required`
+    let (rm4, _) = check_project_runtime_mode(
+        Some(r#"{"permission": {"*": "allow", "bash": "prompt"}}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm4, "approval-required");
+    let (rm5, _) = check_project_runtime_mode(
+        Some(r#"{"permission": {"*": "allow", "bash": false}}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm5, "approval-required");
+
+    // M-1a (V2 plural `agents.<id>.permissions` in user AND project config):
+    let (rm_m1a_user, _) = check_project_runtime_mode(
+        Some(
+            r#"{"permissions": [{"action": "*", "resource": "*", "effect": "allow"}], "agents": {"build": {"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}}}"#,
+        ),
+        None,
+        None,
+    );
+    assert_eq!(rm_m1a_user, "approval-required");
+    let (rm_m1a_proj, _) = check_project_runtime_mode(
+        Some(r#"{"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]}"#),
+        None,
+        Some(
+            r#"{"agents": {"build": {"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}}}"#,
+        ),
+    );
+    assert_eq!(rm_m1a_proj, "approval-required");
+
+    // M-1b (an allow on one agent with NO top-level permission must NEVER elevate project default!):
+    let (rm_m1b_scratch, _) = check_project_runtime_mode(
+        Some(r#"{"agent": {"scratch": {"permission": "allow"}}}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm_m1b_scratch, "approval-required");
+    let (rm_m1b_docs, _) = check_project_runtime_mode(
+        Some(r#"{"agent": {"docs": {"permission": {"edit": "allow"}}}}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm_m1b_docs, "approval-required");
+
+    // Round-3 Note 4: non-string `pattern` (`["src/*"]`), missing `pattern`, or missing `resource` fail closed!
+    let (rm_bad_pat_arr, _) = check_project_runtime_mode(
+        Some(r#"{"permission": [{"permission": "*", "pattern": ["src/*"], "action": "allow"}]}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm_bad_pat_arr, "approval-required");
+    let (rm_missing_pat_edit, _) = check_project_runtime_mode(
+        Some(r#"{"permission": [{"permission": "edit", "action": "allow"}]}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm_missing_pat_edit, "approval-required");
+    let (rm_missing_res_v2, _) = check_project_runtime_mode(
+        Some(r#"{"permissions": [{"action": "edit", "effect": "allow"}]}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm_missing_res_v2, "approval-required");
+
+    // Control: Pure user `"allow"` with no restrictions anywhere still grants `full-access`,
+    // and repo `"allow"` CANNOT raise a user `{"edit": "allow"}` (`auto-accept-edits`) to `full-access`!
+    let (rm_pure, _) = check_project_runtime_mode(Some(r#"{"permission": "allow"}"#), None, None);
+    assert_eq!(rm_pure, "full-access");
+    let (rm_no_escalate, _) = check_project_runtime_mode(
+        Some(r#"{"permission": {"edit": "allow"}}"#),
+        None,
+        Some(r#"{"permission": "allow"}"#),
+    );
+    assert_eq!(rm_no_escalate, "auto-accept-edits");
+
+    // -------------------------------------------------------------------------
+    // 2. Low 2 + Low 3 + Low 4 + Low 5 + Low 6 + Low 7 + Low 8:
+    //    v1 permission rules (with pattern check), export `permissions`/`fork.sessionID`,
+    //    BOM export, RFC 2397 `data:image/png;name=a.png;base64,`, URL-safe base64,
+    //    unmatched `revert.partID`, children of reverted parents, self-parent & cycles,
+    //    and WAL DB with leftover `-shm` and no `-wal`!
+    // -------------------------------------------------------------------------
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let oc_home = root.path().join("oc-lows");
+    let ws = root.path().join("ws-lows");
+    fs::create_dir_all(&oc_home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    let db_path = oc_home.join("opencode.db");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE session_v2 (
+             id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, directory TEXT NOT NULL,
+             title TEXT, permission TEXT, revert TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+         );
+         CREATE TABLE session_message (
+             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+         );
+         CREATE TABLE session (
+             id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT, directory TEXT NOT NULL,
+             title TEXT, permission TEXT, revert TEXT, agent TEXT, model TEXT, cost REAL,
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER
+         );
+         CREATE TABLE message (
+             id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+             time_updated INTEGER NOT NULL, data TEXT NOT NULL
+         );
+         CREATE TABLE part (
+             id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+         );",
+    )
+    .unwrap();
+
+    // Low 2a: v1 wildcard allow `[{"permission":"*","pattern":"*","action":"allow"}]` -> `full-access`
+    // Low 2b: v1 path-scoped edit allow `[{"permission":"edit","pattern":"src/*","action":"allow"}]` -> `approval-required` (no escalation!)
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_v1_perm_full', 'p', NULL, ?1, 'v1 full', '[{\"permission\":\"*\",\"pattern\":\"*\",\"action\":\"allow\"}]', NULL, 1798501000000, 1798501001000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('vp1u', 'ses_v1_perm_full', 'user', 0, 1798501000000, 1798501000000, '{\"text\":\"v1 full\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('vp1a', 'ses_v1_perm_full', 'assistant', 1, 1798501001000, 1798501001000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}')",
+        [],
+    )
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_v1_perm_scoped', 'p', NULL, ?1, 'v1 scoped', '[{\"permission\":\"edit\",\"pattern\":\"src/*\",\"action\":\"allow\"}]', NULL, 1798501010000, 1798501011000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('vp2u', 'ses_v1_perm_scoped', 'user', 0, 1798501010000, 1798501010000, '{\"text\":\"v1 scoped\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('vp2a', 'ses_v1_perm_scoped', 'assistant', 1, 1798501011000, 1798501011000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}')",
+        [],
+    )
+    .unwrap();
+
+    // Low 4 (including Round-3 Notes 2 & 3):
+    // - Fully reverted parent `ses_undone_parent` WITH a leading `model-switched` row 0, a `partID`
+    //   on the reverted user row 1, AND an old v1 `session`+`message` copy (which MUST NOT resurrect!),
+    //   plus non-reverted child `ses_surviving_child` (which MUST promote to top-level)!
+    // - Self-parented `ses_self_parent` (`parent_id = 'ses_self_parent'`)
+    // - 2-node parent cycle `ses_cycle_a <-> ses_cycle_b`
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_undone_parent', 'p', NULL, ?1, 'undone parent', NULL, '{\"messageID\":\"upu1\",\"partID\":\"prt_u1\"}', 1798501100000, 1798501101000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('up_ms0', 'ses_undone_parent', 'model-switched', 0, 1798501099000, 1798501099000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"}}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('upu1', 'ses_undone_parent', 'user', 1, 1798501100000, 1798501100000, '{\"text\":\"undone\"}')",
+        [],
+    )
+    .unwrap();
+    // Stale v1 copy of `ses_undone_parent` MUST NOT come back when v2 is `fully_reverted` (Note 3)!
+    db.execute(
+        "INSERT INTO session VALUES ('ses_undone_parent', 'p', NULL, ?1, 'stale v1 undone', NULL, NULL, 'build', NULL, 0.0, 1798501100000, 1798501101000, NULL)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO message VALUES ('old_v1_u', 'ses_undone_parent', 1798501100000, 1798501100000, '{\"id\":\"old_v1_u\",\"role\":\"user\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('old_v1_p', 'old_v1_u', 'ses_undone_parent', 1798501100000, 1798501100000, '{\"id\":\"old_v1_p\",\"type\":\"text\",\"text\":\"STALE_V1_RESURRECTED_BUG\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_surviving_child', 'p', 'ses_undone_parent', ?1, 'child of undone', NULL, NULL, 1798501102000, 1798501103000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('scu1', 'ses_surviving_child', 'user', 0, 1798501102000, 1798501102000, '{\"text\":\"child\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('sca1', 'ses_surviving_child', 'assistant', 1, 1798501103000, 1798501103000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"CHILD_OF_UNDONE_SURVIVED\"}]}')",
+        [],
+    )
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_self_parent', 'p', 'ses_self_parent', ?1, 'self parent', NULL, NULL, 1798501200000, 1798501201000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('spu1', 'ses_self_parent', 'user', 0, 1798501200000, 1798501200000, '{\"text\":\"self\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('spa1', 'ses_self_parent', 'assistant', 1, 1798501201000, 1798501201000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"SELF_PARENT_SURVIVED\"}]}')",
+        [],
+    )
+    .unwrap();
+
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_cycle_a', 'p', 'ses_cycle_b', ?1, 'cycle A', NULL, NULL, 1798501300000, 1798501301000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('cau1', 'ses_cycle_a', 'user', 0, 1798501300000, 1798501300000, '{\"text\":\"ca\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('caa1', 'ses_cycle_a', 'assistant', 1, 1798501301000, 1798501301000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"CYCLE_A_SURVIVED\"}]}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_v2 VALUES ('ses_cycle_b', 'p', 'ses_cycle_a', ?1, 'cycle B', NULL, NULL, 1798501302000, 1798501303000)",
+        [ws.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('cbu1', 'ses_cycle_b', 'user', 0, 1798501302000, 1798501302000, '{\"text\":\"cb\"}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('cba1', 'ses_cycle_b', 'assistant', 1, 1798501303000, 1798501303000, '{\"model\":{\"providerID\":\"openai\",\"id\":\"gpt-5\"},\"content\":[{\"type\":\"text\",\"text\":\"CYCLE_B_SURVIVED\"}]}')",
+        [],
+    )
+    .unwrap();
+
+    // Checkpoint WAL cleanly, close `db`, and then plant a leftover `opencode.db-shm` with NO `opencode.db-wal` (`Low 5`)!
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(db);
+    let _ = fs::remove_file(oc_home.join("opencode.db-wal"));
+    fs::write(oc_home.join("opencode.db-shm"), [0u8; 32768]).unwrap();
+    assert!(!oc_home.join("opencode.db-wal").exists());
+
+    let apply_lows = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "opencode",
+            "--all",
+        ])
+        .output()
+        .unwrap();
+    assert!(apply_lows.status.success());
+    assert!(
+        !oc_home.join("opencode.db-wal").exists(),
+        "Low 5: WAL DB with leftover -shm and no -wal must NOT create a new 0-byte -wal!"
+    );
+
+    // Low 3 + Low 6 + Low 7 + Low 8: BOM-prefixed standalone export JSON
+    let urlsafe_png = URL_SAFE_NO_PAD.encode(TINY_PNG);
+    let rfc2397_png = format!(
+        "data:image/png;name=diagram.png;base64,{}",
+        BASE64.encode(TINY_PNG)
+    );
+    let bom_export_path = root.path().join("bom-export.json");
+    let export_json = json!({
+        "info": {
+            "id": "ses_bom_export_low3",
+            "location": { "directory": ws.to_str().unwrap() },
+            "permissions": "allow",
+            "fork": { "sessionID": "ses_parent_fork_origin" },
+            "revert": { "messageID": "be_a2_unmatched_part", "partID": "prt_missing_xyz" },
+            "time": { "created": 1798502000000i64, "updated": 1798502010000i64 }
+        },
+        "messages": [
+            {
+                "info": {
+                    "id": "be_u1",
+                    "type": "user",
+                    "text": "Test attachments",
+                    "files": [
+                        { "uri": rfc2397_png },
+                        { "data": urlsafe_png },
+                        { "uri": "file:///etc/passwd" }
+                    ],
+                    "time": { "created": 1798502001000i64 }
+                },
+                "parts": []
+            },
+            {
+                "info": {
+                    "id": "be_a1",
+                    "type": "assistant",
+                    "model": { "providerID": "openai", "id": "gpt-5" },
+                    "finish": "stop",
+                    "time": { "created": 1798502002000i64, "completed": 1798502003000i64 }
+                },
+                "parts": [{ "id": "prt_1", "type": "text", "text": "KEPT_EXPORT_TURN_1" }]
+            },
+            {
+                "info": {
+                    "id": "be_a2_unmatched_part",
+                    "type": "assistant",
+                    "model": { "providerID": "openai", "id": "gpt-5" },
+                    "finish": "stop",
+                    "time": { "created": 1798502005000i64, "completed": 1798502006000i64 }
+                },
+                "parts": [{ "id": "prt_other", "type": "text", "text": "UNMATCHED_PARTID_MUST_BE_DROPPED" }]
+            }
+        ]
+    });
+    fs::write(
+        &bom_export_path,
+        format!(
+            "\u{FEFF}{}",
+            serde_json::to_string_pretty(&export_json).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Verify `load_session_from_path` captures `forked_from_session_id`, `runtime_mode == FullAccess`, and `file://` warning!
+    let oc_cfg_lows = t3_importer::opencode::OpenCodeSourceConfig::from_data_dir(oc_home.clone());
+    let loaded_exp =
+        t3_importer::opencode::load_session_from_path(&oc_cfg_lows, &bom_export_path).unwrap();
+    assert_eq!(loaded_exp.runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(
+        loaded_exp
+            .forked_from_session_id
+            .as_ref()
+            .map(|s| s.as_str()),
+        Some("ses_parent_fork_origin")
+    );
+    assert!(
+        loaded_exp
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped external URI/path OpenCode attachment")),
+        "Low 7: skipped file:// URI must emit warning: {:?}",
+        loaded_exp.warnings
+    );
+
+    let exp_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--opencode-home",
+            oc_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            bom_export_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp_out.status.success(),
+        "Low 8 BOM export --file failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+
+    let conn = open_readonly(&paths).unwrap();
+
+    // Verify Low 2a (`full-access`) & Low 2b (path-scoped `src/*` stays `approval-required`):
+    let rm_v1_full: String = conn
+        .query_row(
+            "SELECT runtime_mode FROM orchestration_v2_projection_threads WHERE thread_id = 't3-importer:v1:thread:opencode:ses_v1_perm_full'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let rm_v1_scoped: String = conn
+        .query_row(
+            "SELECT runtime_mode FROM orchestration_v2_projection_threads WHERE thread_id = 't3-importer:v1:thread:opencode:ses_v1_perm_scoped'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rm_v1_full, "full-access");
+    assert_eq!(rm_v1_scoped, "approval-required");
+
+    // Verify Low 4: child of undone parent, self-parented session, and BOTH cycle nodes survived!
+    for marker in [
+        "CHILD_OF_UNDONE_SURVIVED",
+        "SELF_PARENT_SURVIVED",
+        "CYCLE_A_SURVIVED",
+        "CYCLE_B_SURVIVED",
+    ] {
+        let cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+                 WHERE type = 'assistant_message' AND payload_json LIKE ?1",
+                [format!("%{marker}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1, "Low 4 marker `{marker}` must be imported");
+    }
+    let resurrected_v1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE payload_json LIKE '%STALE_V1_RESURRECTED_BUG%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        resurrected_v1, 0,
+        "Round-3 Note 3: reverted v2 session must NEVER resurrect stale v1 copy"
+    );
+
+    // Verify Low 6 (unmatched `partID` dropped) & Low 7 (`data:image/png;name=diagram.png;base64,` got `image/png` + `diagram.png`, and URL-safe base64 decoded):
+    let unmatched_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE payload_json LIKE '%UNMATCHED_PARTID_MUST_BE_DROPPED%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        unmatched_cnt, 0,
+        "Low 6: unmatched revert.partID must revert the target message"
+    );
+
+    let user_msg_raw: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_messages
+             WHERE thread_id = 't3-importer:v1:thread:opencode:ses_bom_export_low3' AND role = 'user'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let user_msg_v: Value = serde_json::from_str(&user_msg_raw).unwrap();
+    let atts = user_msg_v["attachments"].as_array().unwrap();
+    assert_eq!(
+        atts.len(),
+        2,
+        "Low 7: RFC 2397 named PNG and URL-safe base64 PNG must both attach: {atts:?}"
+    );
+    assert_eq!(atts[0]["mimeType"], "image/png");
+    assert_eq!(atts[0]["name"], "diagram.png");
+    assert_eq!(atts[1]["mimeType"], "image/png");
+
+    let report = verify_imported_state(&conn, &paths).unwrap();
+    assert!(report.is_clean(), "verify issues: {:?}", report.issues);
+
+    // Round-4 Low #1: Pre-SQLite `storage/` parent reverted at its first message must still promote
+    // its non-reverted child (`ses_lj_kid`) to top-level!
+    {
+        let (_t3_lj, paths_lj) = fresh_t3_env();
+        let oc_lj = root.path().join("oc-legacy-reverted-parent");
+        fs::create_dir_all(oc_lj.join("storage/session/p")).unwrap();
+        fs::create_dir_all(oc_lj.join("storage/message/ses_lj")).unwrap();
+        fs::create_dir_all(oc_lj.join("storage/message/ses_lj_kid")).unwrap();
+        fs::create_dir_all(oc_lj.join("storage/part/ses_lj_kid_u")).unwrap();
+        fs::create_dir_all(oc_lj.join("storage/part/ses_lj_kid_a")).unwrap();
+
+        fs::write(
+            oc_lj.join("storage/session/p/ses_lj.json"),
+            json!({
+                "id": "ses_lj",
+                "projectID": "p",
+                "directory": ws.to_str().unwrap(),
+                "revert": { "messageID": "ses_lj_m" },
+                "time": { "created": 1798503000000i64, "updated": 1798503001000i64 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_lj.join("storage/message/ses_lj/ses_lj_m.json"),
+            json!({ "id": "ses_lj_m", "role": "user", "time": { "created": 1798503000000i64 } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_lj.join("storage/session/p/ses_lj_kid.json"),
+            json!({
+                "id": "ses_lj_kid",
+                "projectID": "p",
+                "parentID": "ses_lj",
+                "directory": ws.to_str().unwrap(),
+                "time": { "created": 1798503002000i64, "updated": 1798503003000i64 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_lj.join("storage/message/ses_lj_kid/ses_lj_kid_u.json"),
+            json!({ "id": "ses_lj_kid_u", "role": "user", "time": { "created": 1798503002000i64 } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_lj.join("storage/part/ses_lj_kid_u/p1.json"),
+            json!({ "id": "p1", "type": "text", "text": "legacy kid prompt" }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_lj.join("storage/message/ses_lj_kid/ses_lj_kid_a.json"),
+            json!({ "id": "ses_lj_kid_a", "role": "assistant", "providerID": "openai", "modelID": "gpt-5", "time": { "created": 1798503003000i64 } })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            oc_lj.join("storage/part/ses_lj_kid_a/p2.json"),
+            json!({ "id": "p2", "type": "text", "text": "LEGACY_KID_PROMOTED_OK" }).to_string(),
+        )
+        .unwrap();
+
+        let lj_apply = Command::new(bin)
+            .args([
+                "--t3-home",
+                paths_lj.base_dir.to_str().unwrap(),
+                "--opencode-home",
+                oc_lj.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "opencode",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(lj_apply.status.success());
+        let lj_v: Value = serde_json::from_slice(&lj_apply.stdout).unwrap();
+        assert_eq!(
+            lj_v["created"], 1,
+            "ses_lj_kid must import as top-level: {lj_v}"
+        );
+    }
+
+    // Round-4 Low #2: `{"edit":"allow","*":"ask"}` and `ed*` wildcard deny fail closed to `approval-required`!
+    let (rm_star_ask_edit_allow, _) = check_project_runtime_mode(
+        Some(r#"{"permission": {"edit": "allow", "*": "ask"}}"#),
+        None,
+        None,
+    );
+    assert_eq!(rm_star_ask_edit_allow, "approval-required");
+    let (rm_ed_wildcard_deny, _) = check_project_runtime_mode(
+        Some(
+            r#"{"permissions": [{"action": "edit", "resource": "*", "effect": "allow"}, {"action": "ed*", "resource": "*", "effect": "deny"}]}"#,
+        ),
+        None,
+        None,
+    );
+    assert_eq!(rm_ed_wildcard_deny, "approval-required");
+
+    // Round-4 Low #3: Live WAL writer after `PRAGMA wal_checkpoint(TRUNCATE)` (`0`-byte `-wal` + `-shm`)
+    // must open WITHOUT `immutable=1` so the open reader observes newly committed writes!
+    {
+        let live_wal_dir = root.path().join("oc-live-0byte-wal");
+        fs::create_dir_all(&live_wal_dir).unwrap();
+        let live_wal_db = live_wal_dir.join("opencode.db");
+        let writer = Connection::open(&live_wal_db).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE items (x INT NOT NULL);
+                 INSERT INTO items VALUES (10);",
+            )
+            .unwrap();
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert_eq!(
+            live_wal_dir
+                .join("opencode.db-wal")
+                .metadata()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(live_wal_dir.join("opencode.db-shm").exists());
+
+        let reader =
+            t3_importer::opencode::OpenCodeSourceConfig::open_sqlite_ro_checked(&live_wal_db)
+                .unwrap();
+        writer.execute("INSERT INTO items VALUES (20)", []).unwrap();
+        let sum: i64 = reader
+            .query_row("SELECT SUM(x) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            sum, 30,
+            "reader on live 0-byte WAL + -shm DB must observe subsequent committed writes!"
+        );
+    }
 }

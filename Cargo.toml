@@ -3,12 +3,12 @@ name = "t3-importer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Full-fidelity, idempotent CLI importer for Claude Code and Codex sessions into T3 Code"
+description = "Full-fidelity, idempotent CLI importer for Claude Code, Codex, and OpenCode sessions into T3 Code"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/mLupine/t3-importer"
 homepage = "https://github.com/mLupine/t3-importer"
-keywords = ["claude-code", "codex", "t3-code", "cli", "sqlite"]
+keywords = ["claude-code", "codex", "opencode", "t3-code", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

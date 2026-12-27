@@ -249,12 +249,12 @@ pub fn notify_thread_live(
 
     let out = run_command_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT)?;
     if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!(
-            "t3 thread configure exited {}: {}",
-            out.status, stderr
-        ))
+        return Ok(());
     }
+
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(format!(
+        "t3 thread configure exited {}: {}",
+        out.status, stderr
+    ))
 }

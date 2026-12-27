@@ -668,6 +668,7 @@ fn thread_meta_differs(
     session_title: &str,
     updated: &str,
     git_branch: Option<&str>,
+    archived_at: Option<&str>,
     incoming_prs: &Value,
     desired_fork: Option<&Value>,
 ) -> bool {
@@ -694,6 +695,12 @@ fn thread_meta_differs(
         return true;
     }
     if obj.get("branch").is_none_or(Value::is_null) && git_branch.is_some() {
+        return true;
+    }
+    if !cache.user_unarchived
+        && obj.get("archivedAt").is_none_or(Value::is_null)
+        && archived_at.is_some()
+    {
         return true;
     }
     if let Some(fork_val) = desired_fork
@@ -753,8 +760,13 @@ fn prepare_thread_tree(
     let driver = session.source.t3_driver();
     let created = ts_str(session.created_at);
     let updated = ts_str(session.updated_at);
+    let archived = session.archived_at.map(ts_str);
     let ps_id = provider_session_id(session.source, tid);
-    let pt_id = if session.source == crate::model::SourceKind::Codex && parent_lineage.is_some() {
+    let pt_id = if matches!(
+        session.source,
+        crate::model::SourceKind::Codex | crate::model::SourceKind::OpenCode
+    ) && parent_lineage.is_some()
+    {
         subagent_provider_thread_id(session.source, tid)
     } else {
         provider_thread_id(session.source, &session.native_session_id)
@@ -785,6 +797,7 @@ fn prepare_thread_tree(
             pt_id: pt_id.as_str().to_string(),
             created: created.clone(),
             updated: updated.clone(),
+            archived_at: archived.clone(),
             payload_json: thread_payload_json,
             is_child: parent_lineage.is_some(),
         });
@@ -800,6 +813,7 @@ fn prepare_thread_tree(
                 &session.title,
                 &updated,
                 session.git_branch.as_deref(),
+                archived.as_deref(),
                 &incoming_prs,
                 desired_fork.as_ref(),
             )
@@ -810,6 +824,7 @@ fn prepare_thread_tree(
                 session_title: session.title.clone(),
                 updated: updated.clone(),
                 git_branch: session.git_branch.clone(),
+                archived_at: archived,
                 incoming_prs,
                 desired_fork,
                 is_child: parent_lineage.is_some(),
@@ -2015,9 +2030,21 @@ fn prepare_thread_tree(
                         None
                     };
 
-                    let child_pt_id = sa.child_session.as_ref().map(|cs| {
-                        provider_thread_id(session.source, &cs.native_session_id).into_inner()
-                    });
+                    let child_pt_id = match (&sa.child_session, &child_tid) {
+                        (Some(_), Some(ctid))
+                            if matches!(
+                                session.source,
+                                crate::model::SourceKind::Codex
+                                    | crate::model::SourceKind::OpenCode
+                            ) =>
+                        {
+                            Some(subagent_provider_thread_id(session.source, ctid).into_inner())
+                        }
+                        (Some(cs), _) => Some(
+                            provider_thread_id(session.source, &cs.native_session_id).into_inner(),
+                        ),
+                        _ => None,
+                    };
                     let sa_model = sa
                         .model
                         .clone()
@@ -2363,7 +2390,7 @@ fn build_thread_payload(
         "forkedFrom": forked_from,
         "createdAt": created,
         "updatedAt": updated,
-        "archivedAt": null,
+        "archivedAt": session.archived_at.map(ts_str),
         "settledOverride": null,
         "settledAt": null,
         "unsettledAt": null,
@@ -2793,8 +2820,108 @@ fn ts_str(dt: DateTime<Utc>) -> String {
 fn driver_capabilities_json(source: crate::model::SourceKind) -> Value {
     match source {
         crate::model::SourceKind::Codex => codex_capabilities_json(),
+        crate::model::SourceKind::OpenCode => opencode_capabilities_json(),
         _ => claude_agent_capabilities_json(),
     }
+}
+
+fn opencode_capabilities_json() -> Value {
+    json!({
+        "sessions": {
+            "supportsMultipleProviderThreadsPerSession": true,
+            "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true,
+            "supportsRuntimeModeSwitchInSession": true,
+            "pendingRequestsSurviveRestart": false
+        },
+        "threads": {
+            "canCreateEmptyThread": true,
+            "canReadThreadSnapshot": true,
+            "canRollbackThread": true,
+            "canForkThread": true,
+            "canForkFromTurn": true,
+            "canForkFromSubagentThread": false,
+            "exposesNativeThreadId": true
+        },
+        "turns": {
+            "supportsNativeGoals": true,
+            "exposesNativeTurnId": false,
+            "emitsTurnStarted": true,
+            "emitsTurnCompleted": true,
+            "supportsInterrupt": true,
+            "supportsNativeResume": true,
+            "supportsActiveSteering": true,
+            "supportsSteeringByInterruptRestart": true,
+            "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"
+        },
+        "streaming": {
+            "streamsAssistantText": true,
+            "streamsReasoning": true,
+            "streamsToolOutput": false,
+            "streamsPlanText": false,
+            "emitsMessageCompleted": true
+        },
+        "tools": {
+            "exposesToolItemIds": true,
+            "emitsToolStarted": true,
+            "emitsToolCompleted": true,
+            "emitsToolOutput": true,
+            "supportsMcpTools": false,
+            "supportsDynamicToolCallbacks": false,
+            "supportsBackgroundWait": true
+        },
+        "approvals": {
+            "supportsCommandApproval": true,
+            "supportsFileReadApproval": true,
+            "supportsFileChangeApproval": true,
+            "supportsApplyPatchApproval": true,
+            "approvalsHaveNativeRequestIds": true,
+            "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": true
+        },
+        "planning": {
+            "emitsPlanUpdated": true,
+            "emitsTodoList": true,
+            "emitsProposedPlan": false,
+            "supportsStructuredQuestions": true,
+            "planDeltasHaveItemIds": false
+        },
+        "subagents": {
+            "supportsSubagents": true,
+            "exposesSubagentThreadIds": true,
+            "emitsSubagentLifecycle": true,
+            "canWaitForSubagents": true,
+            "canCloseSubagents": false,
+            "canForkSubagentThread": false
+        },
+        "context": {
+            "acceptsSystemContext": false,
+            "acceptsDeveloperContext": false,
+            "acceptsSyntheticUserContext": true,
+            "canGenerateSummaries": false,
+            "canConsumeHandoffSummaries": true,
+            "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true,
+            "maxRecommendedHandoffChars": null
+        },
+        "checkpointing": {
+            "appCanCheckpointFilesystem": true,
+            "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": true,
+            "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": true
+        },
+        "identity": {
+            "nativeThreadIds": "strong",
+            "nativeTurnIds": "weak",
+            "nativeItemIds": "strong",
+            "nativeRequestIds": "strong"
+        },
+        "runtimePolicy": {
+            "enforcement": "native"
+        }
+    })
 }
 
 fn codex_capabilities_json() -> Value {

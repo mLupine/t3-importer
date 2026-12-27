@@ -890,6 +890,7 @@ pub fn parse_claude_session(
         model_selection: default_selection,
         created_at,
         updated_at,
+        archived_at: None,
         pull_requests,
         latest_context_usage,
         total_cost_usd,
