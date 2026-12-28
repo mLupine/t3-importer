@@ -40,9 +40,23 @@ Full-fidelity, strictly idempotent Rust CLI for importing existing **Claude Code
 
 ## Install
 
-### Pre-built signed binaries (GitHub Releases)
+### Cargo (recommended)
 
-Download the tarball for your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu`) from [Releases](https://github.com/mLupine/t3-importer/releases):
+Install from [crates.io](https://crates.io/crates/t3-importer) (requires Rust 1.89+):
+
+```bash
+cargo install t3-importer
+```
+
+Or install the pre-built GitHub Release binary without compiling via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall):
+
+```bash
+cargo binstall t3-importer
+```
+
+### Manual install from GitHub Releases (pre-built signed binaries)
+
+Pre-built tarballs for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu` are published on [GitHub Releases](https://github.com/mLupine/t3-importer/releases) with `SHA256SUMS.txt`, keyless Sigstore Cosign bundles (`.sigstore.json`), and GitHub SLSA build provenance attestations:
 
 ```bash
 # Example: macOS Apple Silicon (replace v0.1.0 with the latest release tag)
@@ -52,7 +66,7 @@ curl -fsSLO "https://github.com/mLupine/t3-importer/releases/download/${TAG}/${A
 curl -fsSLO "https://github.com/mLupine/t3-importer/releases/download/${TAG}/${ASSET}.sigstore.json"
 curl -fsSLO "https://github.com/mLupine/t3-importer/releases/download/${TAG}/SHA256SUMS.txt"
 
-# Verify SHA-256 checksum, GitHub SLSA build attestation, and/or Sigstore Cosign bundle
+# Verify SHA-256 checksum, GitHub SLSA attestation, and/or Sigstore Cosign signature
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 gh attestation verify "${ASSET}" --repo mLupine/t3-importer
 cosign verify-blob --bundle "${ASSET}.sigstore.json" \
@@ -62,16 +76,6 @@ cosign verify-blob --bundle "${ASSET}.sigstore.json" \
 
 tar -xzf "${ASSET}"
 install -m 0755 t3-importer /usr/local/bin/t3-importer
-```
-
-### Cargo / cargo-binstall
-
-```bash
-# Instant pre-built binary from GitHub Releases (no Rust compilation needed)
-cargo binstall t3-importer
-
-# Or build and install from crates.io (Rust 1.89+)
-cargo install t3-importer
 ```
 
 ### From source
@@ -84,34 +88,34 @@ cargo build --release
 
 ```bash
 # 1. Discover and classify sessions (read-only, safe while T3 is open)
-./target/release/t3-importer scan                     # Claude Code (default)
-./target/release/t3-importer scan --source codex      # Codex (SQLite history + rollout JSONLs)
-./target/release/t3-importer scan --source opencode      # OpenCode (opencode.db v2/v1 + storage JSON)
-./target/release/t3-importer scan --source antigravity   # Antigravity (~/.gemini/{antigravity-cli,antigravity,antigravity-ide,jetski})
-./target/release/t3-importer scan --source grok-build    # Grok Build (~/.grok/sessions)
-./target/release/t3-importer scan --source all           # All 5 sources (Claude Code, Codex, OpenCode, Antigravity, Grok Build)
+t3-importer scan                     # Claude Code (default)
+t3-importer scan --source codex      # Codex (SQLite history + rollout JSONLs)
+t3-importer scan --source opencode   # OpenCode (opencode.db v2/v1 + storage JSON)
+t3-importer scan --source antigravity # Antigravity (~/.gemini/{antigravity-cli,antigravity,antigravity-ide,jetski})
+t3-importer scan --source grok-build # Grok Build (~/.grok/sessions)
+t3-importer scan --source all        # All 5 sources (Claude Code, Codex, OpenCode, Antigravity, Grok Build)
 
 # 2. Preview exact import / update actions (read-only)
-./target/release/t3-importer plan --all
-./target/release/t3-importer plan --source codex --all
-./target/release/t3-importer plan --source opencode --all
-./target/release/t3-importer plan --source all --all
+t3-importer plan --all
+t3-importer plan --source codex --all
+t3-importer plan --source opencode --all
+t3-importer plan --source all --all
 
 # 3. Simulate full row-level diff without mutating any files or database (read-only)
-./target/release/t3-importer apply --source all --all --dry-run
+t3-importer apply --source all --all --dry-run
 
 # 4. Apply directly while T3 Code is running (with a private WAL-safe backup in ~/.t3/backups)
-./target/release/t3-importer apply --source all --all --backup ~/.t3/backups
+t3-importer apply --source all --all --backup ~/.t3/backups
 
 # Or require T3 Code to be closed (exclusive lock mode)
-./target/release/t3-importer apply --source codex --all --offline-only
+t3-importer apply --source codex --all --offline-only
 
-# Import or update one specific session (or an explicit JSONL / rollout file)
-./target/release/t3-importer apply --source codex --session <thread-uuid>
-./target/release/t3-importer apply --file /path/to/rollout-2026-12-27-uuid.jsonl
+# Import or update one specific session (or an explicit transcript / rollout file)
+t3-importer apply --source codex --session <thread-uuid>
+t3-importer apply --file /path/to/rollout-2026-12-27-uuid.jsonl
 
 # 5. Verify counts, positions, FTS5, events, referential integrity, and attachments (read-only)
-./target/release/t3-importer verify
+t3-importer verify
 ```
 
 ### Environment variables & schema flags
