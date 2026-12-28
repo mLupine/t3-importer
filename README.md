@@ -38,11 +38,49 @@ Full-fidelity, strictly idempotent Rust CLI for importing existing **Claude Code
 - **Private WAL-safe backups (`0700` / `0600`):** `--backup <dir>` rejects symlinked backup directories, creates `0700` directories and `0600` database files, pins a read-only WAL snapshot, and copies `statev2.sqlite` + `-wal` via `/bin/cp -c` on macOS (instant copy-on-write clone on APFS; full copy on non-APFS volumes) or `cp --reflink=always` on Linux — falling back to a snapshot-pinned SQLite online backup when CoW clone is unavailable — and verifies the backup opens cleanly.
 - **Zero-mutation re-runs & incremental sync:** Every SQLite upsert uses `ON CONFLICT DO UPDATE` with payload-change guards (never `INSERT OR REPLACE`, preserving rowids for FTS5 and count triggers). Re-running on an unchanged session performs 0 writes; re-running after new Claude turns appends only the delta while preserving user-renamed titles, model changes, PR links, pins, and settled state.
 
-## Usage
+## Install
+
+### Pre-built signed binaries (GitHub Releases)
+
+Download the tarball for your platform (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu`) from [Releases](https://github.com/mLupine/t3-importer/releases):
+
+```bash
+# Example: macOS Apple Silicon (replace v0.1.0 with the latest release tag)
+TAG="v0.1.0"
+ASSET="t3-importer-${TAG}-aarch64-apple-darwin.tar.gz"
+curl -fsSLO "https://github.com/mLupine/t3-importer/releases/download/${TAG}/${ASSET}"
+curl -fsSLO "https://github.com/mLupine/t3-importer/releases/download/${TAG}/${ASSET}.sigstore.json"
+curl -fsSLO "https://github.com/mLupine/t3-importer/releases/download/${TAG}/SHA256SUMS.txt"
+
+# Verify SHA-256 checksum, GitHub SLSA build attestation, and/or Sigstore Cosign bundle
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+gh attestation verify "${ASSET}" --repo mLupine/t3-importer
+cosign verify-blob --bundle "${ASSET}.sigstore.json" \
+  --certificate-identity-regexp "^https://github.com/mLupine/t3-importer/.github/workflows/release.yml@" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  "${ASSET}"
+
+tar -xzf "${ASSET}"
+install -m 0755 t3-importer /usr/local/bin/t3-importer
+```
+
+### Cargo / cargo-binstall
+
+```bash
+# Instant pre-built binary from GitHub Releases (no Rust compilation needed)
+cargo binstall t3-importer
+
+# Or build and install from crates.io (Rust 1.89+)
+cargo install t3-importer
+```
+
+### From source
 
 ```bash
 cargo build --release
 ```
+
+## Usage
 
 ```bash
 # 1. Discover and classify sessions (read-only, safe while T3 is open)
