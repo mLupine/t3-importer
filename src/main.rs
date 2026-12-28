@@ -14,6 +14,7 @@ use t3_importer::claude::jsonl::NoImportableTurnsError;
 use t3_importer::claude::path_guard::{canonicalize_clean, is_regular_non_symlink_file};
 use t3_importer::cli::{Cli, Commands, ScanArgs, SelectionArgs, SourceArg};
 use t3_importer::codex::{CodexSourceConfig, looks_like_codex_rollout, probe_rollout_session_key};
+use t3_importer::grok::{GrokSourceConfig, looks_like_grok_file, probe_grok_session_key};
 use t3_importer::model::{
     CanonicalSession, DiscoveredSession, NativeSessionId, SourceKind, ThreadState,
 };
@@ -56,6 +57,7 @@ struct SourceConfigs {
     codex: CodexSourceConfig,
     opencode: OpenCodeSourceConfig,
     antigravity: AntigravitySourceConfig,
+    grok: GrokSourceConfig,
 }
 
 fn main() -> Result<()> {
@@ -82,6 +84,10 @@ fn main() -> Result<()> {
         antigravity: match cli.antigravity_home {
             Some(dir) => AntigravitySourceConfig::from_base_dir(dir),
             None => AntigravitySourceConfig::default_paths()?,
+        },
+        grok: match cli.grok_home {
+            Some(dir) => GrokSourceConfig::from_grok_home(dir),
+            None => GrokSourceConfig::default_paths()?,
         },
     };
 
@@ -129,7 +135,7 @@ fn ensure_sources_implemented(source_arg: SourceArg) -> Result<Vec<SourceKind>> 
     for source in &sources {
         if !source.is_implemented() {
             bail!(
-                "source `{}` is modeled in the domain IR but not yet implemented (supported: `--source claude`, `--source codex`, `--source opencode`, `--source antigravity`, `--source all`; Grok Build is planned next)",
+                "source `{}` is modeled in the domain IR but not yet implemented (supported: `--source claude`, `--source codex`, `--source opencode`, `--source antigravity`, `--source grok-build`, `--source all`)",
                 source
             );
         }
@@ -182,14 +188,9 @@ fn discover_for_sources(
                     &cfgs.antigravity,
                 )?);
             }
-            other => ensure_sources_implemented(match other {
-                SourceKind::OpenCode => SourceArg::Opencode,
-                SourceKind::Antigravity => SourceArg::Antigravity,
-                SourceKind::GrokBuild => SourceArg::GrokBuild,
-                SourceKind::ClaudeCode => SourceArg::Claude,
-                SourceKind::Codex => SourceArg::Codex,
-            })
-            .map(|_| ())?,
+            SourceKind::GrokBuild => {
+                all.extend(t3_importer::grok::discover_sessions(&cfgs.grok)?);
+            }
         }
     }
     Ok(all)
@@ -356,6 +357,8 @@ enum SessionCandidate {
     OpenCodeFile(PathBuf),
     AntigravitySession(NativeSessionId),
     AntigravityFile(PathBuf),
+    GrokSession(NativeSessionId),
+    GrokFile(PathBuf),
 }
 
 fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> {
@@ -379,6 +382,12 @@ fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> 
         SessionCandidate::AntigravityFile(p) => {
             probe_antigravity_file_session_key(p).map(|sid| (SourceKind::Antigravity, sid))
         }
+        SessionCandidate::GrokSession(session_id) => {
+            Some((SourceKind::GrokBuild, session_id.as_str().to_string()))
+        }
+        SessionCandidate::GrokFile(p) => {
+            probe_grok_session_key(p).map(|sid| (SourceKind::GrokBuild, sid))
+        }
         SessionCandidate::ClaudeFile(p) => {
             if is_regular_non_symlink_file(p) {
                 canonicalize_clean(p)
@@ -394,9 +403,10 @@ fn candidate_dedup_key(cand: &SessionCandidate) -> Option<(SourceKind, String)> 
 impl SessionCandidate {
     fn display_label(&self) -> String {
         match self {
-            Self::ClaudeFile(p) | Self::OpenCodeFile(p) | Self::AntigravityFile(p) => {
-                p.display().to_string()
-            }
+            Self::ClaudeFile(p)
+            | Self::OpenCodeFile(p)
+            | Self::AntigravityFile(p)
+            | Self::GrokFile(p) => p.display().to_string(),
             Self::CodexFiles(paths) => paths
                 .iter()
                 .map(|p| p.display().to_string())
@@ -412,6 +422,7 @@ impl SessionCandidate {
             } => format!("codex:{session_id}"),
             Self::OpenCodeSession(session_id) => format!("opencode:{session_id}"),
             Self::AntigravitySession(session_id) => format!("antigravity:{session_id}"),
+            Self::GrokSession(session_id) => format!("grok-build:{session_id}"),
         }
     }
 }
@@ -445,6 +456,10 @@ fn load_candidate_session(
         SessionCandidate::AntigravityFile(p) => {
             t3_importer::antigravity::load_session_from_path(&cfgs.antigravity, p)
         }
+        SessionCandidate::GrokSession(session_id) => {
+            t3_importer::grok::load_session_by_id(&cfgs.grok, session_id)
+        }
+        SessionCandidate::GrokFile(p) => t3_importer::grok::load_session_from_path(&cfgs.grok, p),
     }
 }
 
@@ -461,7 +476,7 @@ fn discovered_to_candidate(d: DiscoveredSession) -> SessionCandidate {
         }
         SourceKind::OpenCode => SessionCandidate::OpenCodeSession(d.native_session_id),
         SourceKind::Antigravity => SessionCandidate::AntigravitySession(d.native_session_id),
-        _ => SessionCandidate::ClaudeFile(d.transcript_path),
+        SourceKind::GrokBuild => SessionCandidate::GrokSession(d.native_session_id),
     }
 }
 
@@ -486,19 +501,27 @@ fn select_candidates(
         if !f.is_file() {
             bail!("transcript file not found: {}", f.display());
         }
-        let use_antigravity = sel.source == SourceArg::Antigravity
+        let use_grok = sel.source == SourceArg::GrokBuild
             || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
-                && looks_like_antigravity_transcript(f));
-        let use_opencode = !use_antigravity
+                && looks_like_grok_file(f));
+        let use_antigravity = !use_grok
+            && (sel.source == SourceArg::Antigravity
+                || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
+                    && looks_like_antigravity_transcript(f)));
+        let use_opencode = !use_grok
+            && !use_antigravity
             && (sel.source == SourceArg::Opencode
                 || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
                     && looks_like_opencode_file(f)));
-        let use_codex = !use_antigravity
+        let use_codex = !use_grok
+            && !use_antigravity
             && !use_opencode
             && (sel.source == SourceArg::Codex
                 || (matches!(sel.source, SourceArg::Claude | SourceArg::All)
                     && looks_like_codex_rollout(f)));
-        if use_antigravity {
+        if use_grok {
+            candidates.push(SessionCandidate::GrokFile(f.clone()));
+        } else if use_antigravity {
             candidates.push(SessionCandidate::AntigravityFile(f.clone()));
         } else if use_opencode {
             candidates.push(SessionCandidate::OpenCodeFile(f.clone()));

@@ -135,14 +135,14 @@ impl SourceKind {
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
-            Self::GrokBuild => "cursor",
+            Self::GrokBuild => "grok",
         }
     }
 
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            Self::ClaudeCode | Self::Codex | Self::OpenCode | Self::Antigravity
+            Self::ClaudeCode | Self::Codex | Self::OpenCode | Self::Antigravity | Self::GrokBuild
         )
     }
 }

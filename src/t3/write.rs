@@ -767,6 +767,7 @@ fn prepare_thread_tree(
         crate::model::SourceKind::Codex
             | crate::model::SourceKind::OpenCode
             | crate::model::SourceKind::Antigravity
+            | crate::model::SourceKind::GrokBuild
     ) && parent_lineage.is_some()
     {
         subagent_provider_thread_id(session.source, tid)
@@ -2039,6 +2040,7 @@ fn prepare_thread_tree(
                                 crate::model::SourceKind::Codex
                                     | crate::model::SourceKind::OpenCode
                                     | crate::model::SourceKind::Antigravity
+                                    | crate::model::SourceKind::GrokBuild
                             ) =>
                         {
                             Some(subagent_provider_thread_id(session.source, ctid).into_inner())
@@ -2825,8 +2827,107 @@ fn driver_capabilities_json(source: crate::model::SourceKind) -> Value {
         crate::model::SourceKind::Codex => codex_capabilities_json(),
         crate::model::SourceKind::OpenCode => opencode_capabilities_json(),
         crate::model::SourceKind::Antigravity => antigravity_capabilities_json(),
+        crate::model::SourceKind::GrokBuild => grok_capabilities_json(),
         _ => claude_agent_capabilities_json(),
     }
+}
+
+fn grok_capabilities_json() -> Value {
+    json!({
+        "sessions": {
+            "supportsMultipleProviderThreadsPerSession": false,
+            "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true,
+            "supportsRuntimeModeSwitchInSession": false,
+            "pendingRequestsSurviveRestart": false
+        },
+        "threads": {
+            "canCreateEmptyThread": true,
+            "canReadThreadSnapshot": true,
+            "canRollbackThread": true,
+            "canForkThread": false,
+            "canForkFromTurn": false,
+            "canForkFromSubagentThread": false,
+            "exposesNativeThreadId": true
+        },
+        "turns": {
+            "exposesNativeTurnId": false,
+            "emitsTurnStarted": true,
+            "emitsTurnCompleted": true,
+            "supportsInterrupt": true,
+            "supportsNativeResume": false,
+            "supportsActiveSteering": true,
+            "activeSteeringInterruptsTools": false,
+            "supportsSteeringByInterruptRestart": false,
+            "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"
+        },
+        "streaming": {
+            "streamsAssistantText": true,
+            "streamsReasoning": true,
+            "streamsToolOutput": true,
+            "streamsPlanText": false,
+            "emitsMessageCompleted": true
+        },
+        "tools": {
+            "exposesToolItemIds": true,
+            "emitsToolStarted": true,
+            "emitsToolCompleted": true,
+            "emitsToolOutput": true,
+            "supportsMcpTools": true,
+            "supportsDynamicToolCallbacks": false
+        },
+        "approvals": {
+            "supportsCommandApproval": true,
+            "supportsFileReadApproval": true,
+            "supportsFileChangeApproval": true,
+            "supportsApplyPatchApproval": false,
+            "approvalsHaveNativeRequestIds": false,
+            "approvalCallbacksAreLiveOnly": true,
+            "approvalsCanOriginateFromSubagents": false
+        },
+        "planning": {
+            "emitsPlanUpdated": true,
+            "emitsTodoList": true,
+            "emitsProposedPlan": false,
+            "supportsStructuredQuestions": true,
+            "planDeltasHaveItemIds": false
+        },
+        "subagents": {
+            "supportsSubagents": true,
+            "exposesSubagentThreadIds": true,
+            "emitsSubagentLifecycle": true,
+            "canWaitForSubagents": false,
+            "canCloseSubagents": false,
+            "canForkSubagentThread": false
+        },
+        "context": {
+            "acceptsSystemContext": false,
+            "acceptsDeveloperContext": false,
+            "acceptsSyntheticUserContext": true,
+            "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true,
+            "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true,
+            "maxRecommendedHandoffChars": null
+        },
+        "checkpointing": {
+            "appCanCheckpointFilesystem": true,
+            "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": false,
+            "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": true
+        },
+        "identity": {
+            "nativeThreadIds": "strong",
+            "nativeTurnIds": "weak",
+            "nativeItemIds": "weak",
+            "nativeRequestIds": "weak"
+        },
+        "runtimePolicy": {
+            "enforcement": "client-boundary"
+        }
+    })
 }
 
 fn antigravity_capabilities_json() -> Value {

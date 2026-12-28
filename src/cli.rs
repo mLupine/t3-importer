@@ -8,7 +8,7 @@ use crate::model::SourceKind;
 #[command(
     name = "t3-importer",
     version,
-    about = "Full-fidelity, idempotent importer of Claude Code, Codex, OpenCode, and Antigravity sessions into T3 Code"
+    about = "Full-fidelity, idempotent importer of Claude Code, Codex, OpenCode, Antigravity, and Grok Build sessions into T3 Code"
 )]
 pub struct Cli {
     /// Override T3 Code base directory (default: $T3CODE_HOME or ~/.t3).
@@ -30,6 +30,10 @@ pub struct Cli {
     /// Override Antigravity base directory (default: $ANTIGRAVITY_APP_DATA_DIR, $GEMINI_HOME, or ~/.gemini).
     #[arg(long, global = true)]
     pub antigravity_home: Option<PathBuf>,
+
+    /// Override Grok Build home directory (default: $GROK_HOME or ~/.grok).
+    #[arg(long, global = true)]
+    pub grok_home: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -59,6 +63,7 @@ impl SourceArg {
                 SourceKind::Codex,
                 SourceKind::OpenCode,
                 SourceKind::Antigravity,
+                SourceKind::GrokBuild,
             ],
             Self::Opencode => vec![SourceKind::OpenCode],
             Self::Antigravity => vec![SourceKind::Antigravity],

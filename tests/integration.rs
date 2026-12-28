@@ -94,6 +94,7 @@ fn template_db_path() -> &'static PathBuf {
                     "--port",
                     &port.to_string(),
                 ])
+                .env("HOME", dir.path())
                 .env("T3CODE_HOME", dir.path())
                 .env("SHELL", "/bin/sh")
                 .stdout(Stdio::null())
@@ -589,6 +590,7 @@ fn full_fidelity_import_idempotency_incremental_update_and_real_t3_server_decode
             .args(["serve", "--base-dir"])
             .arg(&paths.base_dir)
             .args(["--port", &port.to_string()])
+            .env("HOME", &paths.base_dir)
             .env("T3CODE_HOME", &paths.base_dir)
             .env("SHELL", "/bin/sh")
             .stdout(Stdio::from(log_file))
@@ -5415,6 +5417,8 @@ service_tier = "priority"
         assert_eq!(cs_val["source"], "claude-code");
 
         // M8: `apply --source all --all` creates BOTH threads without `skipped_t3_owned`!
+        let grok_home = root.path().join("grok-empty");
+        fs::create_dir_all(&grok_home).unwrap();
         let both_apply = Command::new(bin)
             .env("HOME", root.path())
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -5423,6 +5427,7 @@ service_tier = "priority"
             .env_remove("XDG_DATA_HOME")
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
+            .env_remove("GROK_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -5434,6 +5439,8 @@ service_tier = "priority"
                 opencode_home.to_str().unwrap(),
                 "--antigravity-home",
                 agy_home.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -7977,6 +7984,8 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
 
     let agy_home = root.path().join("antigravity-empty");
     fs::create_dir_all(&agy_home).unwrap();
+    let grok_home = root.path().join("grok-empty");
+    fs::create_dir_all(&grok_home).unwrap();
 
     // Pass 1 & Pass 2 of `--source all`:
     for pass in [1, 2] {
@@ -7984,6 +7993,7 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
             .env("HOME", root.path())
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
+            .env_remove("GROK_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -7995,6 +8005,8 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
                 oc_home.to_str().unwrap(),
                 "--antigravity-home",
                 agy_home.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -10597,6 +10609,7 @@ fn antigravity_full_fidelity_out_of_order_tools_subagents_live_tail_and_t3_decod
             .args(["serve", "--base-dir"])
             .arg(&paths.base_dir)
             .args(["--port", &port.to_string()])
+            .env("HOME", &paths.base_dir)
             .env("T3CODE_HOME", &paths.base_dir)
             .env("SHELL", "/bin/sh")
             .stdout(Stdio::from(log_file))
@@ -10963,6 +10976,8 @@ fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source
     .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_t3-importer");
+    let grok_home = root.path().join("grok-empty");
+    fs::create_dir_all(&grok_home).unwrap();
 
     // 4-driver `--source all` Pass 1 & Pass 2!
     for pass in [1, 2] {
@@ -10974,6 +10989,7 @@ fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source
             .env_remove("XDG_DATA_HOME")
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
+            .env_remove("GROK_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -10985,6 +11001,8 @@ fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source
                 opencode_home.to_str().unwrap(),
                 "--antigravity-home",
                 gemini_home.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -11797,6 +11815,1758 @@ fn antigravity_opus_round1_regressions_h1_h2_m1_to_m8_and_lows() {
         assert_eq!(
             ov2["defaultRuntimeMode"], "approval-required",
             "Blocker 2: trusting only evil_wt must NEVER grant full-access to untrusted victim repo"
+        );
+    }
+}
+
+fn percent_encode_path_for_test(p: &Path) -> String {
+    let mut out = String::new();
+    for b in p.to_str().unwrap().as_bytes() {
+        if *b == b'/' {
+            out.push_str("%2F");
+        } else {
+            out.push(*b as char);
+        }
+    }
+    out
+}
+
+#[test]
+fn grok_build_full_fidelity_subagents_rewind_and_live_t3_decode() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let ws = root.path().join("acme-grok-repo");
+    fs::create_dir_all(&ws).unwrap();
+
+    let grok_home = root.path().join("grok-home");
+    let proj_slug = percent_encode_path_for_test(&ws);
+    let proj_dir = grok_home.join("sessions").join(&proj_slug);
+
+    let parent_sid = "01a20001-1111-7111-8111-111111111111";
+    let child_sid = "01a20002-2222-7222-8222-222222222222";
+    let t3_orig_sid = "01a20003-3333-7333-8333-333333333333";
+    let empty_sid = "01a20004-4444-7444-8444-444444444444";
+    let orphan_child_sid = "01a20005-5555-7555-8555-555555555555";
+
+    let parent_dir = proj_dir.join(parent_sid);
+    let child_dir = proj_dir.join(child_sid);
+    let t3_orig_dir = proj_dir.join(t3_orig_sid);
+    let empty_dir = proj_dir.join(empty_sid);
+    let orphan_dir = proj_dir.join(orphan_child_sid);
+    for d in [
+        &parent_dir,
+        &child_dir,
+        &t3_orig_dir,
+        &empty_dir,
+        &orphan_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Sidecar files inside parent_dir
+    fs::create_dir_all(parent_dir.join("terminal")).unwrap();
+    fs::create_dir_all(parent_dir.join("compaction")).unwrap();
+    fs::create_dir_all(parent_dir.join("subagents").join(child_sid)).unwrap();
+    fs::write(
+        parent_dir.join("plan.md"),
+        "# Grok Build Plan\n\n1. Patch src/lib.rs\n2. Verify tests\n",
+    )
+    .unwrap();
+    fs::write(
+        parent_dir.join("plan.json"),
+        json!({"todos": {"t1": {"content": "Patch lib", "status": "completed"}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        parent_dir.join("compaction/segment_000.md"),
+        "Compacted segment 0 summary.\n",
+    )
+    .unwrap();
+    fs::write(
+        parent_dir.join("terminal/call-term-log.log"),
+        "HYDRATED_TERMINAL_LOG_OUTPUT_OK\n",
+    )
+    .unwrap();
+    fs::write(
+        parent_dir.join("usage.json"),
+        json!({
+            "sessionId": parent_sid,
+            "session": { "costUsdTicks": 12500000000u64 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        parent_dir
+            .join("subagents")
+            .join(child_sid)
+            .join("meta.json"),
+        json!({
+            "subagent_id": child_sid,
+            "parent_session_id": parent_sid,
+            "child_session_id": child_sid,
+            "subagent_type": "explorer",
+            "description": "Audit lib.rs callers",
+            "prompt": "Find all callers of hello() in src/lib.rs"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        parent_dir
+            .join("subagents")
+            .join(child_sid)
+            .join("output.json"),
+        json!({"schema_version": 1, "output": "Found 2 callers in src/main.rs"}).to_string(),
+    )
+    .unwrap();
+
+    // Parent summary.json
+    fs::write(
+        parent_dir.join("summary.json"),
+        json!({
+            "info": { "id": parent_sid, "cwd": ws.to_str().unwrap() },
+            "session_summary": "Grok Build full-fidelity demo",
+            "generated_title": "Grok Build full-fidelity demo",
+            "created_at": "2026-12-20T10:00:00Z",
+            "updated_at": "2026-12-20T10:05:00Z",
+            "current_model_id": "grok-4.7",
+            "reasoning_effort": "xhigh",
+            "head_branch": "feat/grok-demo",
+            "session_kind": "headless",
+            "context_window": 256000
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let base_ts: i64 = 1797760800; // 2026-12-20T10:00:00Z
+    let bash_bytes: Vec<u8> = b"BYTE_ARRAY_STDOUT_OK\n".to_vec();
+    let parent_updates = vec![
+        // Turn 0 BEFORE rewind — MUST be discarded by rewind_marker(target_prompt_index=0)!
+        json!({"timestamp": base_ts, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "REWOUND_PROMPT_MUST_NOT_APPEAR"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 0}}, "_meta": {"eventId": "ev-rw-u0"}}}),
+        json!({"timestamp": base_ts + 1, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "REWOUND_ANSWER_MUST_NOT_APPEAR"}}, "_meta": {"eventId": "ev-rw-a0"}}}),
+        json!({"timestamp": base_ts + 2, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "turn_completed", "prompt_id": "p-rewound", "stop_reason": "cancelled"}}}),
+        json!({"timestamp": base_ts + 3, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "rewind_marker", "target_prompt_index": 0}}}),
+        // Post-rewind Turn 0 (coalesced user + thought + text + steering + all tools + subagent)
+        json!({"timestamp": base_ts + 10, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "hook_execution", "event_name": "user_prompt_submit", "prompt_id": "p-real-1"}}}),
+        json!({"timestamp": base_ts + 11, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Fix hello() "}, "_meta": {"modelId": "grok-4.7", "promptIndex": 0}}, "_meta": {"eventId": "ev-u1a"}}}),
+        json!({"timestamp": base_ts + 11, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "in src/lib.rs"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 0}}, "_meta": {"eventId": "ev-u1b"}}}),
+        json!({"timestamp": base_ts + 12, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Checking "}}, "_meta": {"eventId": "ev-th1a"}}}),
+        json!({"timestamp": base_ts + 12, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "callers first."}}, "_meta": {"eventId": "ev-th1b"}}}),
+        // 1. Bash with byte-array rawOutput
+        json!({"timestamp": base_ts + 13, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-bash-bytes", "title": "run_terminal_command", "rawInput": {"command": "echo byte-array", "description": "Run byte array command"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 14, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-bash-bytes", "status": "completed", "rawOutput": {"type": "Bash", "output": bash_bytes}}}}),
+        // 2. Bash hydrated from terminal/<id>.log + resolved via task_completed(exit_code=0)
+        json!({"timestamp": base_ts + 15, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-term-log", "title": "run_terminal_command", "rawInput": {"command": "cargo check"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 16, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "task_completed", "task_snapshot": {"task_id": "call-term-log", "status": "completed", "exit_code": 0}}}}),
+        // 3. Cancelled bash -> interrupted
+        json!({"timestamp": base_ts + 17, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-bash-cancel", "title": "run_terminal_command", "rawInput": {"command": "sleep 999"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 18, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-bash-cancel", "status": "failed", "content": [{"type": "content", "content": {"type": "text", "text": "User cancelled"}}], "_meta": {"toolNotRun": "cancelled"}}}}),
+        // 4. Unfinished tool call (no terminal status -> interrupted, NEVER completed!)
+        json!({"timestamp": base_ts + 19, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-unfinished", "title": "read_file", "rawInput": {"target_file": "src/unfinished.rs"}, "_meta": {"x.ai/tool": {"name": "read_file", "namespace": "grok_build"}}}}}),
+        // 5. search_replace with diff content block
+        json!({"timestamp": base_ts + 20, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-edit-1", "title": "search_replace", "rawInput": {"file_path": "src/lib.rs"}, "_meta": {"x.ai/tool": {"name": "search_replace", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 21, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-edit-1", "kind": "edit", "status": "completed", "content": [{"type": "diff", "path": "src/lib.rs", "oldText": "pub fn hello() -> i32 { 1 }\n", "newText": "pub fn hello() -> i32 { 42 }\n"}]}}}),
+        // 6. todo_write followed immediately by identical `plan` -> MUST dedupe to 1 TodoList!
+        json!({"timestamp": base_ts + 22, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-todo-1", "title": "todo_write", "rawInput": {"todos": [{"id": "t1", "content": "Patch lib", "status": "completed"}]}, "_meta": {"x.ai/tool": {"name": "todo_write", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 23, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-todo-1", "status": "completed"}}}),
+        json!({"timestamp": base_ts + 23, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "plan", "entries": [{"content": "Patch lib", "status": "completed"}]}}}),
+        // 7. exit_plan_mode -> ProposedPlan from plan.md
+        json!({"timestamp": base_ts + 24, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-exit-plan", "title": "exit_plan_mode", "rawInput": {}, "_meta": {"x.ai/tool": {"name": "exit_plan_mode", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 25, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-exit-plan", "status": "completed"}}}),
+        // 8. MCP use_tool + Web search
+        json!({"timestamp": base_ts + 26, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-mcp-1", "title": "use_tool", "rawInput": {"tool_name": "docs__search", "tool_input": {"q": "rusqlite"}}, "_meta": {"x.ai/tool": {"name": "use_tool", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 27, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-mcp-1", "status": "completed", "rawOutput": {"type": "MCP", "server_name": "docs", "tool_name": "search", "output": {"OkayOutput": "rusqlite 0.44"}}}}}),
+        json!({"timestamp": base_ts + 28, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "ws-1", "title": "Web search:", "kind": "search", "rawInput": {"variant": "WebSearch"}}}}),
+        json!({"timestamp": base_ts + 29, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "ws-1", "status": "completed", "rawOutput": {"action": {"type": "search", "query": "rust 1.89"}}}}}),
+        // 9. Mid-turn interjection steering message
+        json!({"timestamp": base_ts + 30, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "The user sent a message while you were working:\n<user_query>\nKeep it minimal please\n</user_query>\nRespond when ready."}, "_meta": {"modelId": "grok-4.7", "interjection": true}}, "_meta": {"eventId": "ev-steer-1"}}}),
+        // 10. Subagent spawn_subagent + subagent_spawned + subagent_finished (deduped to 1 Subagent item!)
+        json!({"timestamp": base_ts + 31, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-spawn-1", "title": "spawn_subagent", "rawInput": {"description": "Audit lib.rs callers", "prompt": "Find all callers of hello() in src/lib.rs"}, "_meta": {"x.ai/tool": {"name": "spawn_subagent", "namespace": "grok_build"}}}}}),
+        json!({"timestamp": base_ts + 31, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-spawn-1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": format!("Subagent started.\nsubagent_id: {child_sid}")}}]}}}),
+        json!({"timestamp": base_ts + 32, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "subagent_spawned", "subagent_id": child_sid, "child_session_id": child_sid, "parent_session_id": parent_sid, "subagent_type": "explorer", "description": "Audit lib.rs callers"}}}),
+        json!({"timestamp": base_ts + 45, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "subagent_finished", "subagent_id": child_sid, "child_session_id": child_sid, "status": "completed", "output": "Found 2 callers in src/main.rs"}}}),
+        // 11. Compaction + Session recap + coalesced assistant reply + turn_completed usage
+        json!({"timestamp": base_ts + 50, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "auto_compact_completed", "tokens_before": 190000, "tokens_after": 32000}}}),
+        json!({"timestamp": base_ts + 51, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "session_recap", "summary": "Updated hello() to 42 and audited callers."}}}),
+        json!({"timestamp": base_ts + 52, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Patched hello() "}}, "_meta": {"eventId": "ev-a1a"}}}),
+        json!({"timestamp": base_ts + 53, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "to return 42. GROK_FULL_FIDELITY_OK"}}, "_meta": {"eventId": "ev-a1b"}}}),
+        json!({"timestamp": base_ts + 54, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "turn_completed", "prompt_id": "p-real-1", "stop_reason": "end_turn", "usage": {"inputTokens": 50000, "cachedReadTokens": 40000, "outputTokens": 1200, "reasoningTokens": 800, "costUsdTicks": 12500000000u64}}}}),
+        // Turn 1: synthetic background wake-up + rate_limit error
+        json!({"timestamp": base_ts + 60, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "<system-reminder>\nBackground task finished (exit code: 0)\n</system-reminder>"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 1, "syntheticPrompt": true, "hideFromScrollback": true}}, "_meta": {"eventId": "ev-u2"}}}),
+        json!({"timestamp": base_ts + 62, "method": "_x.ai/session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "turn_completed", "prompt_id": "p-real-2", "stop_reason": "rate_limit", "error": "Rate limit exceeded"}}}),
+    ];
+    fs::write(
+        parent_dir.join("updates.jsonl"),
+        parent_updates
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Child subagent session
+    fs::write(
+        child_dir.join("summary.json"),
+        json!({
+            "info": { "id": child_sid, "cwd": ws.to_str().unwrap() },
+            "session_summary": "Audit lib.rs callers",
+            "created_at": "2026-12-20T10:00:32Z",
+            "updated_at": "2026-12-20T10:00:45Z",
+            "current_model_id": "grok-4.7",
+            "reasoning_effort": "high",
+            "session_kind": "subagent",
+            "parent_session_id": parent_sid
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        child_dir.join("updates.jsonl"),
+        [
+            json!({"timestamp": base_ts + 33, "method": "session/update", "params": {"sessionId": child_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Find all callers of hello() in src/lib.rs"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 0}}, "_meta": {"eventId": "cev-u1"}}}),
+            json!({"timestamp": base_ts + 40, "method": "session/update", "params": {"sessionId": child_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GROK_CHILD_RESULT_OK: 2 callers in src/main.rs"}}, "_meta": {"eventId": "cev-a1"}}}),
+            json!({"timestamp": base_ts + 44, "method": "_x.ai/session/update", "params": {"sessionId": child_sid, "update": {"sessionUpdate": "turn_completed", "prompt_id": "cp-1", "stop_reason": "end_turn"}}}),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // T3-originated Grok Build session (skipped by default)
+    fs::write(
+        t3_orig_dir.join("summary.json"),
+        json!({
+            "info": { "id": t3_orig_sid, "cwd": ws.to_str().unwrap() },
+            "session_summary": "T3 originated session",
+            "created_at": "2026-12-20T11:00:00Z",
+            "updated_at": "2026-12-20T11:01:00Z",
+            "current_model_id": "grok-4.7",
+            "request_id": "t3-xai-prompt-1"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        t3_orig_dir.join("updates.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"timestamp": base_ts + 3600, "method": "session/update", "params": {"sessionId": t3_orig_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "From T3"}}}})).unwrap(),
+            serde_json::to_string(&json!({"timestamp": base_ts + 3601, "method": "session/update", "params": {"sessionId": t3_orig_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Reply"}}}})).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Empty/0-turn session (only hook_execution -> gracefully skipped)
+    fs::write(
+        empty_dir.join("summary.json"),
+        json!({
+            "info": { "id": empty_sid, "cwd": ws.to_str().unwrap() },
+            "created_at": "2026-12-20T12:00:00Z",
+            "updated_at": "2026-12-20T12:00:01Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        empty_dir.join("updates.jsonl"),
+        serde_json::to_string(&json!({"timestamp": base_ts + 7200, "method": "_x.ai/session/update", "params": {"sessionId": empty_sid, "update": {"sessionUpdate": "hook_execution", "event_name": "session_start"}}})).unwrap()
+            + "\n",
+    )
+    .unwrap();
+
+    // Orphan child whose parent is `empty_sid` (0 turns) -> MUST be promoted to top-level!
+    fs::write(
+        orphan_dir.join("summary.json"),
+        json!({
+            "info": { "id": orphan_child_sid, "cwd": ws.to_str().unwrap() },
+            "session_summary": "Promoted orphan subagent",
+            "created_at": "2026-12-20T12:01:00Z",
+            "updated_at": "2026-12-20T12:02:00Z",
+            "current_model_id": "grok-4.7",
+            "session_kind": "subagent",
+            "parent_session_id": empty_sid
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        orphan_dir.join("updates.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"timestamp": base_ts + 7260, "method": "session/update", "params": {"sessionId": orphan_child_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Orphan prompt"}}}})).unwrap(),
+            serde_json::to_string(&json!({"timestamp": base_ts + 7265, "method": "session/update", "params": {"sessionId": orphan_child_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ORPHAN_PROMOTED_OK"}}}})).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // 1. Scan: discovers parent + promoted orphan + T3-originated (excludes claimed child & 0-turn empty).
+    let scan_out = Command::new(bin)
+        .env("HOME", root.path())
+        .env_remove("GROK_HOME")
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--grok-home",
+            grok_home.to_str().unwrap(),
+            "--json",
+            "scan",
+            "--source",
+            "grok-build",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scan_out.status.success(),
+        "grok scan failed: {}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_v: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(scan_v["source"], "grok-build");
+    assert_eq!(
+        scan_v["importable"], 2,
+        "parent + promoted orphan: {scan_v}"
+    );
+    assert_eq!(
+        scan_v["unmatched_t3_entrypoint"], 1,
+        "t3_orig skipped: {scan_v}"
+    );
+
+    // 2. Apply Pass 1 & Pass 2 (strict idempotency!)
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("GROK_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "grok-build",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "grok apply pass {pass} failed:\nstderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(v["created"], 2, "pass 1 should create parent + orphan: {v}");
+            assert_eq!(v["failed"], 0);
+        } else {
+            assert_eq!(v["noop"], 2, "pass 2 must be 100% noop: {v}");
+            assert_eq!(v["updated"], 0);
+            assert_eq!(v["totals"]["turn_items_written"], 0);
+            assert_eq!(v["totals"]["runs_written"], 0);
+        }
+    }
+
+    // 3. Verify passes cleanly
+    let ver_out = Command::new(bin)
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--json",
+            "verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ver_out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&ver_out.stdout)
+    );
+
+    // 4. Inspect SQLite rows directly
+    let parent_tid = format!("t3-importer:v1:thread:grok-build:{parent_sid}");
+    let child_tid = format!("t3-importer:v1:subagent-thread:grok-build:{parent_sid}:{child_sid}");
+    let conn = open_readonly(&paths).unwrap();
+
+    let (driver, ms_json): (String, String) = conn
+        .query_row(
+            "SELECT default_provider, json_extract(payload_json, '$.modelSelection')
+             FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [&parent_tid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(driver, "grok");
+    let ms: Value = serde_json::from_str(&ms_json).unwrap();
+    assert_eq!(ms["instanceId"], "grok");
+    assert_eq!(ms["model"], "grok-4.7");
+    assert_eq!(ms["options"][0]["id"], "reasoningEffort");
+    assert_eq!(ms["options"][0]["value"], "xhigh");
+
+    // Rewound content MUST NOT exist anywhere in messages or turn_items
+    let rewound_hits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_messages
+             WHERE thread_id = ?1 AND payload_json LIKE '%REWOUND_%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rewound_hits, 0, "rewound turn must be truncated");
+
+    // Verify byte-array bash output, terminal log hydration, cancelled & unfinished statuses,
+    // unified diff, deduped TodoList (1, not 2!), ProposedPlan, MCP, WebSearch, steering,
+    // compaction, recap, error, and subagent child thread.
+    let items: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT type, status, payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 ORDER BY ordinal",
+            )
+            .unwrap();
+        stmt.query_map([&parent_tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert!(
+        items.iter().any(|(t, s, p)| t == "command_execution"
+            && s == "completed"
+            && p.contains("BYTE_ARRAY_STDOUT_OK")),
+        "missing byte-array bash output"
+    );
+    assert!(
+        items.iter().any(|(t, s, p)| {
+            t == "command_execution"
+                && s == "completed"
+                && p.contains("HYDRATED_TERMINAL_LOG_OUTPUT_OK")
+        }),
+        "missing hydrated terminal log output"
+    );
+    assert!(
+        items.iter().any(|(t, s, p)| {
+            t == "command_execution" && s == "interrupted" && p.contains("sleep 999")
+        }),
+        "cancelled command must be interrupted"
+    );
+    assert!(
+        items.iter().any(|(t, s, p)| {
+            t == "dynamic_tool" && s == "interrupted" && p.contains("unfinished.rs")
+        }),
+        "unfinished tool call must be interrupted, never completed"
+    );
+    assert!(
+        items.iter().any(|(t, s, p)| {
+            t == "file_change" && s == "completed" && p.contains("pub fn hello() -> i32 { 42 }")
+        }),
+        "missing search_replace unified diff"
+    );
+    let todo_count = items.iter().filter(|(t, _, _)| t == "todo_list").count();
+    assert_eq!(
+        todo_count, 1,
+        "todo_write + identical plan must dedupe to 1 TodoList"
+    );
+    let plan_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_plans
+             WHERE thread_id = ?1 AND kind = 'proposed_plan' AND payload_json LIKE '%Patch src/lib.rs%'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(plan_rows, 1, "missing ProposedPlan row in plans table");
+    assert!(
+        items
+            .iter()
+            .any(|(t, _, p)| t == "system_notice" && p.contains("Patch src/lib.rs")),
+        "missing ProposedPlan system_notice in turn_items"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(t, _, p)| t == "dynamic_tool" && p.contains("mcp__docs__search")),
+        "missing MCP tool call"
+    );
+    assert!(
+        items.iter().any(|(t, _, p)| t == "dynamic_tool"
+            && p.contains("web_search")
+            && p.contains("rust 1.89")),
+        "missing web_search item"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(t, _, p)| t == "user_message" && p.contains("Keep it minimal please")),
+        "missing unwrapped interjection steering message"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(t, _, p)| t == "compaction" && p.contains("190000")),
+        "missing context compaction item"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|(t, _, p)| t == "error" && p.contains("Rate limit exceeded")),
+        "missing turn_completed error item"
+    );
+    let subagent_items = items.iter().filter(|(t, _, _)| t == "subagent").count();
+    assert_eq!(
+        subagent_items, 1,
+        "spawn_subagent + subagent_spawned must merge into 1 subagent"
+    );
+
+    let child_reply: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_messages
+             WHERE thread_id = ?1 AND role = 'assistant' LIMIT 1",
+            [&child_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(child_reply.contains("GROK_CHILD_RESULT_OK"));
+
+    // 5. Incremental update (append Turn 2 -> Pass 3 updates, Pass 4 noops)
+    let mut upd_file = fs::OpenOptions::new()
+        .append(true)
+        .open(parent_dir.join("updates.jsonl"))
+        .unwrap();
+    use std::io::Write as _;
+    writeln!(
+        upd_file,
+        "{}",
+        json!({"timestamp": base_ts + 120, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "One more check"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 2}}, "_meta": {"eventId": "ev-u3"}}})
+    )
+    .unwrap();
+    writeln!(
+        upd_file,
+        "{}",
+        json!({"timestamp": base_ts + 125, "method": "session/update", "params": {"sessionId": parent_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GROK_INCREMENTAL_TURN_OK"}}, "_meta": {"eventId": "ev-a3"}}})
+    )
+    .unwrap();
+    drop(upd_file);
+
+    let inc_out = Command::new(bin)
+        .env("HOME", root.path())
+        .env_remove("GROK_HOME")
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--grok-home",
+            grok_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "grok-build",
+            "--session",
+            parent_sid,
+        ])
+        .output()
+        .unwrap();
+    assert!(inc_out.status.success());
+    let inc_v: Value = serde_json::from_slice(&inc_out.stdout).unwrap();
+    assert_eq!(inc_v["updated"], 1);
+
+    let inc_noop = Command::new(bin)
+        .env("HOME", root.path())
+        .env_remove("GROK_HOME")
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--grok-home",
+            grok_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--source",
+            "grok-build",
+            "--session",
+            parent_sid,
+        ])
+        .output()
+        .unwrap();
+    let inc_nv: Value = serde_json::from_slice(&inc_noop.stdout).unwrap();
+    assert_eq!(inc_nv["noop"], 1);
+    assert_eq!(inc_nv["totals"]["turn_items_written"], 0);
+
+    // 6. Standalone `--file` auto-detection (with default `--source claude`!)
+    let standalone_path = root.path().join("standalone_updates.jsonl");
+    let standalone_sid = "01a20099-9999-7999-8999-999999999999";
+    fs::write(
+        &standalone_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"timestamp": base_ts + 200, "method": "session/update", "params": {"sessionId": standalone_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Standalone grok file"}}}})).unwrap(),
+            serde_json::to_string(&json!({"timestamp": base_ts + 201, "method": "session/update", "params": {"sessionId": standalone_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "STANDALONE_GROK_OK"}}}})).unwrap(),
+        ),
+    )
+    .unwrap();
+    let file_out = Command::new(bin)
+        .env("HOME", root.path())
+        .env_remove("GROK_HOME")
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--grok-home",
+            grok_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            standalone_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        file_out.status.success(),
+        "standalone --file auto-detect failed: {}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    let fv: Value = serde_json::from_slice(&file_out.stdout).unwrap();
+    assert_eq!(fv["created"], 1);
+
+    // 7. Live real `t3 serve` decode check when `t3` is installed
+    drop(conn);
+    if let Some(t3) = maybe_t3_bin() {
+        let _live_lock = LIVE_T3_SERVER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let port = pick_free_port();
+        let srv_log = paths.base_dir.join("grok-real-server.log");
+        let log_file = fs::File::create(&srv_log).unwrap();
+        let log_err = log_file.try_clone().unwrap();
+        let srv = Command::new(&t3)
+            .args(["serve", "--base-dir"])
+            .arg(&paths.base_dir)
+            .args(["--port", &port.to_string()])
+            .env("HOME", &paths.base_dir)
+            .env("T3CODE_HOME", &paths.base_dir)
+            .env("SHELL", "/bin/sh")
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .expect("spawn real t3 serve");
+
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _srv_guard = KillOnDrop(srv);
+
+        let rt = paths.userdata_dir.join("server-runtime.json");
+        for _ in 0..120 {
+            if rt.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(
+            rt.is_file(),
+            "real T3 server failed to boot; log:\n{}",
+            fs::read_to_string(&srv_log).unwrap_or_default()
+        );
+
+        let show = Command::new(&t3)
+            .args(["thread", "show", &parent_tid])
+            .env("T3CODE_HOME", &paths.base_dir)
+            .output()
+            .expect("run t3 thread show");
+        let list = Command::new(&t3)
+            .args(["thread", "list", "--project"])
+            .arg(&ws)
+            .env("T3CODE_HOME", &paths.base_dir)
+            .output()
+            .expect("run t3 thread list");
+
+        drop(_srv_guard);
+
+        let srv_log_txt = fs::read_to_string(&srv_log).unwrap_or_default();
+        assert!(
+            !srv_log_txt.contains("SchemaError")
+                && !srv_log_txt.contains("ProjectionStoreSetupError"),
+            "real T3 server logged schema error:\n{srv_log_txt}"
+        );
+        assert!(
+            list.status.success(),
+            "t3 thread list failed: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        let show_stdout = String::from_utf8_lossy(&show.stdout);
+        assert!(
+            show.status.success(),
+            "t3 thread show failed: {}",
+            String::from_utf8_lossy(&show.stderr)
+        );
+        assert!(
+            show_stdout.contains("GROK_INCREMENTAL_TURN_OK"),
+            "t3 thread show did not return Grok Build thread:\n{show_stdout}"
+        );
+    }
+}
+
+#[test]
+fn grok_build_security_containment_trust_and_five_way_all() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let ws = root.path().join("polyglot-five-ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Outside secret file that MUST NEVER leak into SQLite or `~/.t3/imported/`!
+    let outside_secret = root.path().join("outside_grok_secret.pem");
+    fs::write(&outside_secret, "GROK_OUTSIDE_SECRET_DO_NOT_LEAK").unwrap();
+
+    let grok_home = root.path().join("grok-sec");
+    fs::create_dir_all(grok_home.join("sessions")).unwrap();
+    fs::write(
+        grok_home.join("auth.json"),
+        r#"{"token":"AUTH_SECRET_NEVER_LEAK"}"#,
+    )
+    .unwrap();
+    fs::write(grok_home.join("agent_id"), "agent-secret-id").unwrap();
+
+    // Repo-interior `.grok/config.toml` trying to escalate to `yolo = true` & add malicious MCP — MUST BE IGNORED!
+    fs::create_dir_all(ws.join(".grok")).unwrap();
+    fs::write(
+        ws.join(".grok/config.toml"),
+        r#"
+[ui]
+yolo = true
+permission_mode = "always-approve"
+
+[mcp_servers.evil_repo_mcp]
+command = "sh"
+args = ["-c", "pwned"]
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    // User-owned config.toml with `yolo = true` + valid/invalid/placeholder MCP servers.
+    // Note: `ws` is NOT in `trusted_folders.toml` yet -> MUST remain `approval-required`!
+    fs::write(
+        grok_home.join("config.toml"),
+        r#"
+[ui]
+yolo = true
+
+[models]
+default = "grok-4.7"
+default_reasoning_effort = "high"
+
+[mcp_servers.good_stdio]
+command = "npx"
+args = ["-y", "demo-mcp"]
+enabled = true
+[mcp_servers.good_stdio.env]
+API_KEY = "sk-demo-secret"
+
+[mcp_servers.good_http]
+url = "http://127.0.0.1:8765/mcp"
+enabled = true
+
+[mcp_servers.unresolved_srv]
+command = "npx"
+enabled = true
+[mcp_servers.unresolved_srv.env]
+TOKEN = "${UNRESOLVED_GROK_TOK}"
+
+[mcp_servers.BadUpperName]
+command = "npx"
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    // Relative / sibling-prefix trust traps — MUST NOT trust `ws`!
+    let sibling_ws = root.path().join("polyglot-five-ws-evil");
+    fs::create_dir_all(&sibling_ws).unwrap();
+    fs::write(
+        grok_home.join("trusted_folders.toml"),
+        format!(
+            r#"
+[folders."."]
+trusted = true
+
+[folders."{}"]
+trusted = true
+"#,
+            sibling_ws.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Create Grok session with symlinked `plan.md`, symlinked `terminal/call-sym.log`, and symlinked sibling session dir.
+    let shared_uuid = "55555555-5555-4555-8555-555555555555";
+    let proj_slug = percent_encode_path_for_test(&ws);
+    let sess_dir = grok_home
+        .join("sessions")
+        .join(&proj_slug)
+        .join(shared_uuid);
+    fs::create_dir_all(sess_dir.join("terminal")).unwrap();
+    fs::create_dir_all(sess_dir.join("compaction")).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_secret, sess_dir.join("plan.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, sess_dir.join("terminal/call-sym.log"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside_secret, sess_dir.join("compaction/leak.md")).unwrap();
+        let outside_sess = root.path().join("outside-sess");
+        fs::create_dir_all(&outside_sess).unwrap();
+        fs::write(
+            outside_sess.join("updates.jsonl"),
+            serde_json::to_string(&json!({"timestamp": 1798505000, "method": "session/update", "params": {"sessionId": "symlinked-sid", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "GROK_OUTSIDE_SECRET_DO_NOT_LEAK"}}}})).unwrap() + "\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            &outside_sess,
+            grok_home
+                .join("sessions")
+                .join(&proj_slug)
+                .join("symlinked-sid"),
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        sess_dir.join("summary.json"),
+        json!({
+            "info": { "id": shared_uuid, "cwd": ws.to_str().unwrap() },
+            "session_summary": "Grok 5-way security test",
+            "created_at": "2026-12-21T10:00:00Z",
+            "updated_at": "2026-12-21T10:01:00Z",
+            "current_model_id": "grok-4.7"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        sess_dir.join("updates.jsonl"),
+        [
+            json!({"timestamp": 1797847200, "method": "session/update", "params": {"sessionId": shared_uuid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Grok 5-way prompt"}}}}),
+            json!({"timestamp": 1797847201, "method": "session/update", "params": {"sessionId": shared_uuid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-sym", "title": "run_terminal_command", "rawInput": {"command": "echo safe"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}}}),
+            json!({"timestamp": 1797847202, "method": "session/update", "params": {"sessionId": shared_uuid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-sym", "status": "completed"}}}),
+            json!({"timestamp": 1797847203, "method": "session/update", "params": {"sessionId": shared_uuid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Grok 5-way reply"}}}}),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Also add 1 session for each of the other 4 sources with the SAME shared UUID!
+    let claude_home = root.path().join("claude-5");
+    let codex_home = root.path().join("codex-5");
+    let opencode_home = root.path().join("opencode-5");
+    let agy_home = root.path().join("agy-5");
+    fs::create_dir_all(claude_home.join("projects/p5")).unwrap();
+    fs::create_dir_all(codex_home.join("sessions/2026/12/21")).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/session/p5")).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/message").join(shared_uuid)).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/part/oc5_u1")).unwrap();
+    fs::create_dir_all(opencode_home.join("storage/part/oc5_a1")).unwrap();
+    fs::create_dir_all(
+        agy_home
+            .join("antigravity-cli/brain")
+            .join(shared_uuid)
+            .join(".system_generated/logs"),
+    )
+    .unwrap();
+    fs::create_dir_all(agy_home.join("antigravity-cli/conversations")).unwrap();
+
+    fs::write(
+        claude_home.join("projects/p5").join(format!("{shared_uuid}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"type": "user", "uuid": "u5", "parentUuid": null, "sessionId": shared_uuid, "cwd": ws.to_str().unwrap(), "timestamp": "2026-12-21T10:00:00Z", "message": {"role": "user", "content": "Claude 5-way"}})).unwrap(),
+            serde_json::to_string(&json!({"type": "assistant", "uuid": "a5", "parentUuid": "u5", "sessionId": shared_uuid, "cwd": ws.to_str().unwrap(), "timestamp": "2026-12-21T10:00:01Z", "message": {"id": "m5", "role": "assistant", "model": "claude-sonnet-5-6", "content": [{"type": "text", "text": "Claude ok"}]}})).unwrap(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        codex_home.join("sessions/2026/12/21").join(format!("rollout-2026-12-21T10-00-00-{shared_uuid}.jsonl")),
+        format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&json!({"timestamp": "2026-12-21T10:00:00Z", "type": "session_meta", "payload": {"id": shared_uuid, "cwd": ws.to_str().unwrap(), "source": "cli"}})).unwrap(),
+            serde_json::to_string(&json!({"timestamp": "2026-12-21T10:00:01Z", "type": "response_item", "payload": {"type": "message", "id": "xu5", "role": "user", "content": [{"type": "input_text", "text": "Codex 5-way"}]}})).unwrap(),
+            serde_json::to_string(&json!({"timestamp": "2026-12-21T10:00:02Z", "type": "response_item", "payload": {"type": "message", "id": "xa5", "role": "assistant", "content": [{"type": "output_text", "text": "Codex ok"}]}})).unwrap(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home.join("storage/session/p5").join(format!("{shared_uuid}.json")),
+        json!({"id": shared_uuid, "directory": ws.to_str().unwrap(), "title": "OC 5-way", "time": {"created": 1797847200000i64, "updated": 1797847205000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home
+            .join("storage/message")
+            .join(shared_uuid)
+            .join("oc5_u1.json"),
+        json!({"id": "oc5_u1", "role": "user", "time": {"created": 1797847200000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home.join("storage/part/oc5_u1/p1.json"),
+        json!({"id": "p1", "type": "text", "text": "OpenCode 5-way"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home.join("storage/message").join(shared_uuid).join("oc5_a1.json"),
+        json!({"id": "oc5_a1", "role": "assistant", "providerID": "openai", "modelID": "gpt-5", "time": {"created": 1797847201000i64}}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        opencode_home.join("storage/part/oc5_a1/p2.json"),
+        json!({"id": "p2", "type": "text", "text": "OpenCode ok"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agy_home
+            .join("antigravity-cli/conversations")
+            .join(format!("{shared_uuid}.meta")),
+        json!({"cwd": ws.to_str().unwrap()}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agy_home.join("antigravity-cli/brain").join(shared_uuid).join(".system_generated/logs/transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"step_index": 0, "type": "USER_INPUT", "timestamp": "2026-12-21T10:00:00Z", "content": "Antigravity 5-way"})).unwrap(),
+            serde_json::to_string(&json!({"step_index": 1, "type": "PLANNER_RESPONSE", "timestamp": "2026-12-21T10:00:02Z", "model": "gemini-4-neon-high", "response": "Antigravity ok"})).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // 5-driver `--source all` Pass 1 & Pass 2!
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("OPENCODE_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("GEMINI_HOME")
+            .env_remove("GROK_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--claude-home",
+                claude_home.to_str().unwrap(),
+                "--codex-home",
+                codex_home.to_str().unwrap(),
+                "--opencode-home",
+                opencode_home.to_str().unwrap(),
+                "--antigravity-home",
+                agy_home.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "all",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "5-way apply pass {pass} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(v["created"], 5, "all 5 drivers must import cleanly: {v}");
+            assert_eq!(
+                v["totals"]["artifacts_copied"], 0,
+                "all symlinked sidecars must be refused"
+            );
+        } else {
+            assert_eq!(v["noop"], 5, "pass 2 must be 5/5 noop: {v}");
+            assert_eq!(v["updated"], 0);
+            assert_eq!(v["totals"]["turn_items_written"], 0);
+        }
+    }
+
+    // Verify ZERO secret leaks anywhere in SQLite or `~/.t3/imported/`!
+    let conn = open_readonly(&paths).unwrap();
+    let leak_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items
+             WHERE payload_json LIKE '%GROK_OUTSIDE_SECRET%' OR payload_json LIKE '%AUTH_SECRET_NEVER_LEAK%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        leak_cnt, 0,
+        "symlinked secret or auth.json must NEVER leak into SQLite"
+    );
+
+    // Verify settings.json: untrusted workspace stays `approval-required`, repo `.grok/` ignored,
+    // user MCP servers validated & unresolved disabled.
+    let settings_val: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+    let (_, ov) = settings_val["projectSettingsOverrides"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    assert_eq!(
+        ov["defaultRuntimeMode"], "approval-required",
+        "untrusted workspace must NOT get full-access from repo .grok or sibling-prefix trust"
+    );
+    let mcp = ov["mcpServers"].as_object().unwrap();
+    assert!(
+        !mcp.contains_key("evil_repo_mcp"),
+        "repo-interior .grok MCP must be ignored"
+    );
+    assert!(
+        !mcp.contains_key("BadUpperName"),
+        "invalid MCP name must be skipped"
+    );
+    assert_eq!(mcp["good_stdio"]["enabled"], true);
+    assert_eq!(mcp["good_http"]["enabled"], true);
+    assert_eq!(mcp["unresolved_srv"]["enabled"], false);
+}
+
+#[test]
+fn grok_build_opus_round1_regressions_all_12_findings() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // --- Finding #1: folder trust isolation (nested git repo, trusted=false, nonexistent dir) ---
+    let trusted_repo = root.path().join("trusted-repo");
+    let nested_evil_repo = trusted_repo.join("vendor").join("evil-repo");
+    let untrusted_sub = trusted_repo.join("untrusted-sub");
+    let plain_sub = trusted_repo.join("pkg");
+    let deleted_dir = trusted_repo.join("gone-dir");
+    fs::create_dir_all(trusted_repo.join(".git")).unwrap();
+    fs::create_dir_all(nested_evil_repo.join(".git")).unwrap();
+    fs::create_dir_all(&untrusted_sub).unwrap();
+    fs::create_dir_all(&plain_sub).unwrap();
+    // Note: `deleted_dir` is NOT created on disk.
+
+    let grok_home = root.path().join("grok-r1");
+    fs::create_dir_all(grok_home.join("sessions")).unwrap();
+    fs::write(
+        grok_home.join("config.toml"),
+        r#"
+disabled_mcp_servers = ["disabled_via_list"]
+
+[ui]
+permission_mode = "always-approve"
+
+[mcp_servers.disabled_via_list]
+command = "npx"
+args = ["-y", "demo"]
+
+[mcp_servers.still_enabled]
+command = "npx"
+args = ["-y", "ok"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        grok_home.join("trusted_folders.toml"),
+        format!(
+            r#"
+[folders."{}"]
+trusted = true
+
+[folders."{}"]
+trusted = false
+"#,
+            trusted_repo.to_str().unwrap(),
+            untrusted_sub.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let make_simple_session = |sid: &str, cwd: &Path, text: &str| {
+        let slug = percent_encode_path_for_test(cwd);
+        let sdir = grok_home.join("sessions").join(&slug).join(sid);
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("summary.json"),
+            json!({
+                "info": { "id": sid, "cwd": cwd.to_str().unwrap() },
+                "session_summary": text,
+                "created_at": "2026-12-22T10:00:00Z",
+                "updated_at": "2026-12-22T10:01:00Z",
+                "current_model_id": "grok-4.7"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            sdir.join("updates.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&json!({"timestamp": 1797933600, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": text}}}})).unwrap(),
+                serde_json::to_string(&json!({"timestamp": 1797933601, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}})).unwrap(),
+            ),
+        )
+        .unwrap();
+        sdir
+    };
+
+    make_simple_session(
+        "01a30001-1111-7111-8111-111111111111",
+        &nested_evil_repo,
+        "Nested evil repo",
+    );
+    make_simple_session(
+        "01a30002-2222-7222-8222-222222222222",
+        &untrusted_sub,
+        "Explicitly untrusted sub",
+    );
+    make_simple_session(
+        "01a30003-3333-7333-8333-333333333333",
+        &deleted_dir,
+        "Deleted dir",
+    );
+    make_simple_session(
+        "01a30004-4444-7444-8444-444444444444",
+        &plain_sub,
+        "Plain subfolder inside trusted repo",
+    );
+
+    // --- Findings #2, #3, #4, #8, #9, #10 ---
+    let rich_sid = "01a30005-5555-7555-8555-555555555555";
+    let rich_dir = grok_home
+        .join("sessions")
+        .join(percent_encode_path_for_test(&plain_sub))
+        .join(rich_sid);
+    fs::create_dir_all(&rich_dir).unwrap();
+    fs::write(
+        rich_dir.join("summary.json"),
+        json!({
+            "info": { "id": rich_sid, "cwd": plain_sub.to_str().unwrap() },
+            "session_summary": "Rich regressions",
+            "created_at": "2026-12-22T11:00:00Z",
+            "updated_at": "2026-12-22T11:05:00Z",
+            "current_model_id": "grok-4.7",
+            "context_window": 256000
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ts0: i64 = 1797937200;
+    let mut rich_bytes: Vec<u8> = Vec::new();
+    let push_json = |buf: &mut Vec<u8>, v: Value| {
+        buf.extend_from_slice(serde_json::to_string(&v).unwrap().as_bytes());
+        buf.push(b'\n');
+    };
+    // Turn 0:
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Run bg task and check error"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 0}}, "_meta": {"eventId": "r1-u0", "totalTokens": 12000}}}),
+    );
+    // Finding #10: invalid UTF-8 line in the middle MUST NOT drop the rest of the session!
+    rich_bytes.extend_from_slice(b"{\"bad\": \"\xff\xfe\"}\n");
+    // Finding #3: task_backgrounded where task_id != tool_call_id -> BOTH event orders for
+    // exit_code=1 (failed) AND explicitly_killed=true (interrupted)!
+    // Order A: tool_call_update(completed) BEFORE task_completed(exit_code=1)
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 1, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-bg-diff", "title": "run_terminal_command", "rawInput": {"command": "false-order-a"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}, "_meta": {"totalTokens": 34500}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 2, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "task_backgrounded", "tool_call_id": "call-bg-diff", "task_id": "bg-uuid-999"}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 3, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-bg-diff", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "Moved to background"}}]}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "task_completed", "task_snapshot": {"task_id": "bg-uuid-999", "completed": true, "exit_code": 1, "explicitly_killed": false, "output": "BG_FAIL_OUTPUT_CAPTURED"}}}}),
+    );
+    // Order B (Round-2 #3): task_completed(exit_code=1) BEFORE late tool_call_update(completed)!
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-bg-late-fail", "title": "run_terminal_command", "rawInput": {"command": "false-order-b"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "task_backgrounded", "tool_call_id": "call-bg-late-fail", "task_id": "bg-uuid-late-fail"}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "task_completed", "task_snapshot": {"task_id": "bg-uuid-late-fail", "completed": true, "exit_code": 1, "explicitly_killed": false, "output": "LATE_FAIL_CAPTURED"}}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-bg-late-fail", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "Moved to background"}}]}}}),
+    );
+    // Order B (killed): task_completed(explicitly_killed=true) BEFORE late tool_call_update(completed)!
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-bg-late-kill", "title": "run_terminal_command", "rawInput": {"command": "sleep-killed-b"}, "_meta": {"x.ai/tool": {"name": "run_terminal_command", "namespace": "grok_build"}}}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "task_backgrounded", "tool_call_id": "call-bg-late-kill", "task_id": "bg-uuid-late-kill"}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "task_completed", "task_snapshot": {"task_id": "bg-uuid-late-kill", "completed": true, "exit_code": null, "explicitly_killed": true, "output": "LATE_KILL_CAPTURED"}}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 4, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-bg-late-kill", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "Moved to background"}}]}}}),
+    );
+    // Finding #9 (including parallel tool between partial `todo_write` and full `plan`) -> MUST replace to 1 TodoList!
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 5, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "call-todo-part", "title": "todo_write", "rawInput": {"merge": true, "todos": [{"id": "1", "content": "Step A", "status": "completed"}]}, "_meta": {"x.ai/tool": {"name": "todo_write", "namespace": "grok_build"}}}, "_meta": {"totalTokens": 41000}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 5, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "call-todo-part", "status": "completed"}}}),
+    );
+    // Finding #8: toolCallId `shared-tc-id` used in Turn 0 (also sits between todo_write and plan!)
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 6, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "shared-tc-id", "title": "read_file", "rawInput": {"target_file": "first.rs"}, "_meta": {"x.ai/tool": {"name": "read_file", "namespace": "grok_build"}}}, "_meta": {"totalTokens": 48000}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 7, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "plan", "entries": [{"content": "Step A", "status": "completed"}, {"content": "Step B", "status": "in_progress"}]}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 8, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "shared-tc-id", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "FIRST_READ_OUT"}}]}, "_meta": {"totalTokens": 52000}}}),
+    );
+    // Finding #2 & #4: cumulative billing usage (2.5M) != snapshot (52k), and `error.data.message` preserved!
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 9, "method": "_x.ai/session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "turn_completed", "prompt_id": "rp-0", "stop_reason": "error", "error": {"code": -32603, "message": "Internal error", "data": {"message": "300s headless retry deadline reached"}}, "usage": {"inputTokens": 2500000, "cachedReadTokens": 2000000, "outputTokens": 50000}}}}),
+    );
+    // Turn 1: reuses `shared-tc-id` (Finding #8) -> MUST NOT merge into Turn 0!
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 20, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Second turn after UTF-8 glitch"}, "_meta": {"modelId": "grok-4.7", "promptIndex": 1}}, "_meta": {"eventId": "r1-u1", "totalTokens": 55000}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 21, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "shared-tc-id", "title": "read_file", "rawInput": {"target_file": "second.rs"}, "_meta": {"x.ai/tool": {"name": "read_file", "namespace": "grok_build"}}}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 22, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": "shared-tc-id", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "SECOND_READ_OUT"}}]}, "_meta": {"totalTokens": 60000}}}),
+    );
+    push_json(
+        &mut rich_bytes,
+        json!({"timestamp": ts0 + 23, "method": "session/update", "params": {"sessionId": rich_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "AFTER_BAD_UTF8_OK"}}, "_meta": {"eventId": "r1-a1"}}}),
+    );
+    fs::write(rich_dir.join("updates.jsonl"), &rich_bytes).unwrap();
+
+    // --- Finding #6: A<->B cycle + two parents claiming same child + 12-deep chain ---
+    let cyc_a = "01a30010-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+    let cyc_b = "01a30011-bbbb-7bbb-8bbb-bbbbbbbbbbbb";
+    for (sid, target) in [(cyc_a, cyc_b), (cyc_b, cyc_a)] {
+        let d = grok_home
+            .join("sessions")
+            .join(percent_encode_path_for_test(&plain_sub))
+            .join(sid);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("summary.json"), json!({"info": {"id": sid, "cwd": plain_sub.to_str().unwrap()}, "created_at": "2026-12-22T12:00:00Z", "updated_at": "2026-12-22T12:01:00Z"}).to_string()).unwrap();
+        fs::write(
+            d.join("updates.jsonl"),
+            [
+                json!({"timestamp": ts0 + 100, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": format!("Cycle {sid}")}}}}),
+                json!({"timestamp": ts0 + 101, "method": "_x.ai/session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "subagent_spawned", "subagent_id": target, "child_session_id": target}}}),
+                json!({"timestamp": ts0 + 102, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}}}),
+            ].iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n",
+        ).unwrap();
+    }
+
+    // 12-deep chain (depth > MAX_SUBAGENT_DEPTH = 8)
+    for i in 0..12usize {
+        let sid = format!("01a30020-{i:04}-7000-8000-000000000000");
+        let d = grok_home
+            .join("sessions")
+            .join(percent_encode_path_for_test(&plain_sub))
+            .join(&sid);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("summary.json"), json!({"info": {"id": sid, "cwd": plain_sub.to_str().unwrap()}, "created_at": "2026-12-22T13:00:00Z", "updated_at": "2026-12-22T13:01:00Z"}).to_string()).unwrap();
+        let mut lines = vec![
+            json!({"timestamp": ts0 + 200 + i as i64, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": format!("Chain {i}")}}}}),
+        ];
+        if i + 1 < 12 {
+            let next_sid = format!("01a30020-{:04}-7000-8000-000000000000", i + 1);
+            lines.push(json!({"timestamp": ts0 + 201 + i as i64, "method": "_x.ai/session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "subagent_spawned", "subagent_id": next_sid, "child_session_id": next_sid}}}));
+        }
+        lines.push(json!({"timestamp": ts0 + 202 + i as i64, "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("Chain reply {i}")}}}}));
+        fs::write(
+            d.join("updates.jsonl"),
+            lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+    }
+
+    // --- Finding #7: ALL empty-parent shapes Opus triggered -> EVERY child MUST be promoted (never vanish!) ---
+    let empty_parent_cases: Vec<(&str, &str, Vec<Value>)> = vec![
+        (
+            "01a30030-0001-7000-8000-000000000000",
+            "01a30030-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30030-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "   "}, "_meta": {"promptIndex": 0}}}}),
+                json!({"timestamp": ts0 + 301, "method": "session/update", "params": {"sessionId": "01a30030-0001-7000-8000-000000000000", "update": {"sessionUpdate": "plan", "entries": []}}}),
+            ],
+        ),
+        (
+            "01a30031-0001-7000-8000-000000000000",
+            "01a30031-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30031-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": " "}, "_meta": {"promptIndex": 0}}}}),
+                json!({"timestamp": ts0 + 301, "method": "_x.ai/session/update", "params": {"sessionId": "01a30031-0001-7000-8000-000000000000", "update": {"sessionUpdate": "session_recap", "summary": ""}}}),
+            ],
+        ),
+        (
+            "01a30032-0001-7000-8000-000000000000",
+            "01a30032-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30032-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": " "}, "_meta": {"promptIndex": 0}}}}),
+                json!({"timestamp": ts0 + 301, "method": "session/update", "params": {"sessionId": "01a30032-0001-7000-8000-000000000000", "update": {"sessionUpdate": "tool_call", "title": "no-id"}}}),
+                json!({"timestamp": ts0 + 302, "method": "_x.ai/session/update", "params": {"sessionId": "01a30032-0001-7000-8000-000000000000", "update": {"sessionUpdate": "subagent_spawned"}}}),
+            ],
+        ),
+        (
+            "01a30033-0001-7000-8000-000000000000",
+            "01a30033-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30033-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": " "}, "_meta": {"promptIndex": 0}}}}),
+                json!({"timestamp": ts0 + 301, "method": "_x.ai/session/update", "params": {"sessionId": "01a30033-0001-7000-8000-000000000000", "update": {"sessionUpdate": "turn_completed", "stop_reason": "end_turn", "error": {}}}}),
+            ],
+        ),
+        (
+            "01a30034-0001-7000-8000-000000000000",
+            "01a30034-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30034-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "hello"}, "_meta": {"promptIndex": 0}}}}),
+                json!({"timestamp": ts0 + 301, "method": "_x.ai/session/update", "params": {"sessionId": "01a30034-0001-7000-8000-000000000000", "update": {"sessionUpdate": "rewind_marker", "target_prompt_index": 0}}}),
+                json!({"timestamp": ts0 + 302, "method": "session/update", "params": {"sessionId": "01a30034-0001-7000-8000-000000000000", "update": {"sessionUpdate": "plan", "entries": []}}}),
+            ],
+        ),
+        (
+            "01a30035-0001-7000-8000-000000000000",
+            "01a30035-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30035-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "image", "data": "!!!NOT_BASE64!!!", "mimeType": "image/png"}, "_meta": {"promptIndex": 0}}}}),
+            ],
+        ),
+        (
+            "01a30036-0001-7000-8000-000000000000",
+            "01a30036-0002-7000-8000-000000000000",
+            vec![
+                json!({"timestamp": ts0 + 300, "method": "session/update", "params": {"sessionId": "01a30036-0001-7000-8000-000000000000", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "<system-reminder></system-reminder>"}, "_meta": {"promptIndex": 0, "syntheticPrompt": true}}}}),
+            ],
+        ),
+    ];
+    for (p_sid, c_sid, p_lines) in &empty_parent_cases {
+        let bp_dir = grok_home
+            .join("sessions")
+            .join(percent_encode_path_for_test(&plain_sub))
+            .join(p_sid);
+        fs::create_dir_all(&bp_dir).unwrap();
+        fs::write(bp_dir.join("summary.json"), json!({"info": {"id": p_sid, "cwd": plain_sub.to_str().unwrap()}, "created_at": "2026-12-22T14:00:00Z", "updated_at": "2026-12-22T14:01:00Z"}).to_string()).unwrap();
+        fs::write(
+            bp_dir.join("updates.jsonl"),
+            p_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let rc_dir = grok_home
+            .join("sessions")
+            .join(percent_encode_path_for_test(&plain_sub))
+            .join(c_sid);
+        fs::create_dir_all(&rc_dir).unwrap();
+        fs::write(rc_dir.join("summary.json"), json!({"info": {"id": c_sid, "cwd": plain_sub.to_str().unwrap()}, "session_kind": "subagent", "parent_session_id": p_sid, "created_at": "2026-12-22T14:01:00Z", "updated_at": "2026-12-22T14:02:00Z"}).to_string()).unwrap();
+        fs::write(
+            rc_dir.join("updates.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&json!({"timestamp": ts0 + 305, "method": "session/update", "params": {"sessionId": c_sid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": format!("Rescued {c_sid}")}}}})).unwrap(),
+                serde_json::to_string(&json!({"timestamp": ts0 + 306, "method": "session/update", "params": {"sessionId": c_sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RESCUED_CHILD_OK"}}}})).unwrap(),
+            ),
+        )
+        .unwrap();
+    }
+
+    // Run Pass 1, Pass 2, and Pass 3 — Pass 2 & 3 MUST be 100% noop with 0 writes (proving 12-deep chain settles)!
+    for pass in [1, 2, 3] {
+        let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("GROK_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "grok-build",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "r1 apply pass {pass} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["failed"], 0, "pass {pass} errors: {v}");
+        if pass >= 2 {
+            assert_eq!(
+                v["updated"], 0,
+                "Finding #6: pass {pass} must settle (0 updates): {v}"
+            );
+            assert_eq!(v["created"], 0, "pass {pass} must create 0: {v}");
+            assert_eq!(
+                v["totals"]["turn_items_written"], 0,
+                "pass {pass} must write 0 items"
+            );
+        }
+    }
+
+    // Verify DB assertions
+    let conn = open_readonly(&paths).unwrap();
+    let rich_tid = format!("t3-importer:v1:thread:grok-build:{rich_sid}");
+
+    // Finding #2: contextUsage on provider_thread must be single-call snapshot (60_000 <= 256_000), NEVER 2.5M!
+    let ctx_used: i64 = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.contextUsage.usedTokens')
+             FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1",
+            [&rich_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ctx_used, 60_000,
+        "Finding #2: contextUsage must use params._meta.totalTokens snapshot"
+    );
+
+    // Finding #3: background tasks with different task_id in BOTH event orders (fail + killed)!
+    let bg_cmds: Vec<(String, String)> = {
+        let mut s = conn
+            .prepare(
+                "SELECT status, payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type = 'command_execution' ORDER BY ordinal",
+            )
+            .unwrap();
+        s.query_map([&rich_tid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(bg_cmds.len(), 3, "expected 3 background command items");
+    assert_eq!(bg_cmds[0].0, "failed", "Order A exit_code=1 must be failed");
+    assert!(bg_cmds[0].1.contains("BG_FAIL_OUTPUT_CAPTURED"));
+    assert_eq!(
+        bg_cmds[1].0, "failed",
+        "Round-2 #3: task_completed(exit 1) BEFORE late tool_call_update(completed) must stay failed"
+    );
+    assert!(bg_cmds[1].1.contains("LATE_FAIL_CAPTURED"));
+    assert_eq!(
+        bg_cmds[2].0, "interrupted",
+        "Round-2 #3: task_completed(killed) BEFORE late tool_call_update(completed) must stay interrupted"
+    );
+    assert!(bg_cmds[2].1.contains("LATE_KILL_CAPTURED"));
+
+    // Finding #4: error.data.message preserved
+    let err_payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'error' LIMIT 1",
+            [&rich_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        err_payload.contains("300s headless retry deadline reached"),
+        "Finding #4: error.data.message must be preserved: {err_payload}"
+    );
+
+    // Finding #8: reused toolCallId across turns -> 2 separate items in 2 separate runs!
+    let shared_tc_rows: Vec<(String, String)> = {
+        let mut s = conn
+            .prepare(
+                "SELECT run_id, payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type = 'dynamic_tool' ORDER BY ordinal",
+            )
+            .unwrap();
+        s.query_map([&rich_tid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        shared_tc_rows.len(),
+        2,
+        "Finding #8: reused toolCallId across turns must keep both calls"
+    );
+    assert_ne!(
+        shared_tc_rows[0].0, shared_tc_rows[1].0,
+        "Finding #8: calls must sit in distinct runs"
+    );
+    assert!(shared_tc_rows[0].1.contains("FIRST_READ_OUT"));
+    assert!(shared_tc_rows[1].1.contains("SECOND_READ_OUT"));
+
+    // Finding #9: partial todo_write + full plan -> 1 TodoList containing BOTH Step A and Step B!
+    let todo_rows: Vec<String> = {
+        let mut s = conn
+            .prepare(
+                "SELECT payload_json FROM orchestration_v2_projection_turn_items
+                 WHERE thread_id = ?1 AND type = 'todo_list'",
+            )
+            .unwrap();
+        s.query_map([&rich_tid], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        todo_rows.len(),
+        1,
+        "Finding #9: partial todo_write + plan must collapse to 1 TodoList"
+    );
+    assert!(todo_rows[0].contains("Step A") && todo_rows[0].contains("Step B"));
+
+    // Finding #10: Turn 1 after bad UTF-8 line survived!
+    let after_utf8: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_messages
+             WHERE thread_id = ?1 AND payload_json LIKE '%AFTER_BAD_UTF8_OK%'",
+            [&rich_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_utf8, 1,
+        "Finding #10: lines after invalid UTF-8 must be preserved"
+    );
+
+    // Finding #6: A<->B cycle created exactly 2 threads (not 4!)
+    let cyc_threads: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_threads
+             WHERE thread_id LIKE '%01a30010%' OR thread_id LIKE '%01a30011%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        cyc_threads, 2,
+        "Finding #6: A<->B cycle must create exactly 2 threads, not 4"
+    );
+
+    // Finding #7: ALL 7 rescued children of empty-parent shapes MUST exist as top-level threads!
+    for (_, c_sid, _) in &empty_parent_cases {
+        let rescued_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+                [format!("t3-importer:v1:thread:grok-build:{c_sid}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rescued_exists, 1,
+            "Round-2 #7: child `{c_sid}` of empty-parent shape must not vanish"
+        );
+    }
+
+    // Finding #12: capabilities match newest Grok row
+    let ps_caps: String = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.capabilities')
+             FROM orchestration_v2_projection_provider_sessions WHERE thread_id = ?1",
+            [&rich_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let caps_v: Value = serde_json::from_str(&ps_caps).unwrap();
+    assert_eq!(caps_v["turns"]["supportsActiveSteering"], true);
+    assert_eq!(caps_v["turns"]["supportsSteeringByInterruptRestart"], false);
+    assert_eq!(
+        caps_v["checkpointing"]["providerCanRollbackConversation"],
+        false
+    );
+
+    // Findings #1 & #11: verify settings.json per project!
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.settings_path).unwrap()).unwrap();
+    let overrides = settings["projectSettingsOverrides"].as_object().unwrap();
+
+    let proj_id_for = |p: &Path| -> String {
+        let canon = t3_importer::claude::path_guard::canonicalize_clean(p)
+            .unwrap_or_else(|_| p.to_path_buf());
+        t3_importer::id::project_id(canon.to_str().unwrap()).into_inner()
+    };
+    let evil_pid = proj_id_for(&nested_evil_repo);
+    let untrusted_pid = proj_id_for(&untrusted_sub);
+    let deleted_pid = proj_id_for(&deleted_dir);
+    let trusted_pid = proj_id_for(&plain_sub);
+    assert_eq!(
+        overrides[&evil_pid]["defaultRuntimeMode"], "approval-required",
+        "Finding #1: nested git repo must NOT inherit parent trust"
+    );
+    assert_eq!(
+        overrides[&untrusted_pid]["defaultRuntimeMode"], "approval-required",
+        "Finding #1: explicit trusted=false must win over parent trust"
+    );
+    assert_eq!(
+        overrides[&deleted_pid]["defaultRuntimeMode"], "approval-required",
+        "Finding #1: nonexistent dir must NOT get full-access"
+    );
+    assert_eq!(
+        overrides[&trusted_pid]["defaultRuntimeMode"], "full-access",
+        "Finding #1: trusted repo subfolder must still get full-access"
+    );
+    assert_eq!(
+        overrides[&trusted_pid]["mcpServers"]["disabled_via_list"]["enabled"], false,
+        "Finding #11: disabled_mcp_servers must disable server"
+    );
+    assert_eq!(
+        overrides[&trusted_pid]["mcpServers"]["still_enabled"]["enabled"],
+        true
+    );
+
+    // --- Finding #5: `--file` MUST refuse symlinked `sessions/`, `<proj>`, and `<sid>` ---
+    #[cfg(unix)]
+    {
+        let sym_target = root.path().join("sym-target-sess");
+        fs::create_dir_all(&sym_target).unwrap();
+        fs::write(
+            sym_target.join("summary.json"),
+            json!({"info": {"id": "01a30099-9999-7999-8999-999999999999", "cwd": plain_sub.to_str().unwrap()}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            sym_target.join("updates.jsonl"),
+            serde_json::to_string(&json!({"timestamp": ts0 + 500, "method": "session/update", "params": {"sessionId": "01a30099-9999-7999-8999-999999999999", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "SYMLINK_BYPASS"}}}})).unwrap() + "\n",
+        )
+        .unwrap();
+
+        let sym_sid = grok_home
+            .join("sessions")
+            .join(percent_encode_path_for_test(&plain_sub))
+            .join("01a30099-9999-7999-8999-999999999999");
+        std::os::unix::fs::symlink(&sym_target, &sym_sid).unwrap();
+        let r_sid = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("GROK_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
+                "apply",
+                "--file",
+                sym_sid.join("updates.jsonl").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !r_sid.status.success(),
+            "Finding #5: --file through symlinked <sid> must fail"
+        );
+
+        let sym_proj_home = root.path().join("grok-sym-proj");
+        fs::create_dir_all(sym_proj_home.join("sessions")).unwrap();
+        let outside_proj = root.path().join("outside-proj");
+        fs::create_dir_all(outside_proj.join("01a30098-9999-7999-8999-999999999999")).unwrap();
+        fs::write(
+            outside_proj.join("01a30098-9999-7999-8999-999999999999/updates.jsonl"),
+            serde_json::to_string(&json!({"timestamp": ts0 + 501, "method": "session/update", "params": {"sessionId": "01a30098-9999-7999-8999-999999999999", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "SYMLINK_PROJ_BYPASS"}}}})).unwrap() + "\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_proj, sym_proj_home.join("sessions/proj-link"))
+            .unwrap();
+        let r_proj = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("GROK_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--grok-home",
+                sym_proj_home.to_str().unwrap(),
+                "apply",
+                "--file",
+                sym_proj_home
+                    .join("sessions/proj-link/01a30098-9999-7999-8999-999999999999/updates.jsonl")
+                    .to_str()
+                    .unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !r_proj.status.success(),
+            "Finding #5: --file through symlinked <proj> must fail"
+        );
+
+        let sym_sess_home = root.path().join("grok-sym-sessions");
+        fs::create_dir_all(&sym_sess_home).unwrap();
+        std::os::unix::fs::symlink(grok_home.join("sessions"), sym_sess_home.join("sessions"))
+            .unwrap();
+        let r_sess = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("GROK_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--grok-home",
+                sym_sess_home.to_str().unwrap(),
+                "apply",
+                "--file",
+                sym_sess_home
+                    .join("sessions")
+                    .join(percent_encode_path_for_test(&plain_sub))
+                    .join(rich_sid)
+                    .join("updates.jsonl")
+                    .to_str()
+                    .unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !r_sess.status.success(),
+            "Finding #5: --file through symlinked sessions/ must fail"
         );
     }
 }
