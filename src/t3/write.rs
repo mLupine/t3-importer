@@ -768,6 +768,7 @@ fn prepare_thread_tree(
             | crate::model::SourceKind::OpenCode
             | crate::model::SourceKind::Antigravity
             | crate::model::SourceKind::GrokBuild
+            | crate::model::SourceKind::Cursor
     ) && parent_lineage.is_some()
     {
         subagent_provider_thread_id(session.source, tid)
@@ -854,7 +855,10 @@ fn prepare_thread_tree(
         driver_capabilities_json(session.source),
     );
     ps_obj.insert("lastError".into(), Value::Null);
-    if session.source == crate::model::SourceKind::ClaudeCode {
+    if matches!(
+        session.source,
+        crate::model::SourceKind::ClaudeCode | crate::model::SourceKind::Cursor
+    ) {
         ps_obj.insert("extensionStatuses".into(), json!([]));
     }
     ps_obj.insert("createdAt".into(), json!(created));
@@ -2041,6 +2045,7 @@ fn prepare_thread_tree(
                                     | crate::model::SourceKind::OpenCode
                                     | crate::model::SourceKind::Antigravity
                                     | crate::model::SourceKind::GrokBuild
+                                    | crate::model::SourceKind::Cursor
                             ) =>
                         {
                             Some(subagent_provider_thread_id(session.source, ctid).into_inner())
@@ -2828,8 +2833,109 @@ fn driver_capabilities_json(source: crate::model::SourceKind) -> Value {
         crate::model::SourceKind::OpenCode => opencode_capabilities_json(),
         crate::model::SourceKind::Antigravity => antigravity_capabilities_json(),
         crate::model::SourceKind::GrokBuild => grok_capabilities_json(),
+        crate::model::SourceKind::Cursor => cursor_capabilities_json(),
         _ => claude_agent_capabilities_json(),
     }
+}
+
+fn cursor_capabilities_json() -> Value {
+    json!({
+        "sessions": {
+            "supportsMultipleProviderThreadsPerSession": false,
+            "supportsModelSwitchInSession": true,
+            "supportsProviderSwitchingViaHandoff": true,
+            "supportsRuntimeModeSwitchInSession": false,
+            "pendingRequestsSurviveRestart": false
+        },
+        "threads": {
+            "canCreateEmptyThread": true,
+            "canReadThreadSnapshot": true,
+            "canRollbackThread": true,
+            "canForkThread": false,
+            "canForkFromTurn": false,
+            "canForkFromSubagentThread": false,
+            "exposesNativeThreadId": true
+        },
+        "turns": {
+            "exposesNativeTurnId": true,
+            "emitsTurnStarted": true,
+            "emitsTurnCompleted": true,
+            "supportsInterrupt": true,
+            "supportsNativeResume": true,
+            "supportsActiveSteering": true,
+            "activeSteeringInterruptsTools": true,
+            "activeSteeringAcceptsAttachments": false,
+            "supportsSteeringByInterruptRestart": true,
+            "supportsQueuedMessages": true,
+            "terminalStatusQuality": "strong"
+        },
+        "streaming": {
+            "streamsAssistantText": true,
+            "streamsReasoning": true,
+            "streamsToolOutput": true,
+            "streamsPlanText": true,
+            "emitsMessageCompleted": true
+        },
+        "tools": {
+            "exposesToolItemIds": true,
+            "emitsToolStarted": true,
+            "emitsToolCompleted": true,
+            "emitsToolOutput": true,
+            "supportsMcpTools": true,
+            "supportsDynamicToolCallbacks": false,
+            "supportsBackgroundWait": true
+        },
+        "approvals": {
+            "supportsCommandApproval": false,
+            "supportsFileReadApproval": false,
+            "supportsFileChangeApproval": false,
+            "supportsApplyPatchApproval": false,
+            "approvalsHaveNativeRequestIds": false,
+            "approvalCallbacksAreLiveOnly": false,
+            "approvalsCanOriginateFromSubagents": false
+        },
+        "planning": {
+            "emitsPlanUpdated": true,
+            "emitsTodoList": true,
+            "emitsProposedPlan": true,
+            "supportsStructuredQuestions": false,
+            "planDeltasHaveItemIds": true
+        },
+        "subagents": {
+            "supportsSubagents": true,
+            "exposesSubagentThreadIds": false,
+            "emitsSubagentLifecycle": true,
+            "canWaitForSubagents": true,
+            "canCloseSubagents": false,
+            "canForkSubagentThread": false
+        },
+        "context": {
+            "acceptsSystemContext": false,
+            "acceptsDeveloperContext": false,
+            "acceptsSyntheticUserContext": true,
+            "canGenerateSummaries": true,
+            "canConsumeHandoffSummaries": true,
+            "supportsDeltaHandoff": true,
+            "supportsFullThreadHandoff": true,
+            "maxRecommendedHandoffChars": null
+        },
+        "checkpointing": {
+            "appCanCheckpointFilesystem": true,
+            "supportsNestedCheckpointScopes": true,
+            "providerCanRollbackConversation": true,
+            "providerRollbackReturnsSnapshot": true,
+            "providerCanReadConversationSnapshot": true
+        },
+        "identity": {
+            "nativeThreadIds": "strong",
+            "nativeTurnIds": "strong",
+            "nativeItemIds": "weak",
+            "nativeRequestIds": "none"
+        },
+        "runtimePolicy": {
+            "enforcement": "native"
+        }
+    })
 }
 
 fn grok_capabilities_json() -> Value {

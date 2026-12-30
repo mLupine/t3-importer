@@ -8,7 +8,7 @@ use crate::model::SourceKind;
 #[command(
     name = "t3-importer",
     version,
-    about = "Full-fidelity, idempotent importer of Claude Code, Codex, OpenCode, Antigravity, and Grok Build sessions into T3 Code"
+    about = "Full-fidelity, idempotent importer of Claude Code, Codex, OpenCode, Antigravity, Grok Build, and Cursor sessions into T3 Code"
 )]
 pub struct Cli {
     /// Override T3 Code base directory (default: $T3CODE_HOME or ~/.t3).
@@ -35,6 +35,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub grok_home: Option<PathBuf>,
 
+    /// Override Cursor home directory (default: $CURSOR_HOME or ~/.cursor).
+    #[arg(long, global = true)]
+    pub cursor_home: Option<PathBuf>,
+
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     pub json: bool,
@@ -51,6 +55,7 @@ pub enum SourceArg {
     Opencode,
     Antigravity,
     GrokBuild,
+    Cursor,
 }
 
 impl SourceArg {
@@ -64,10 +69,12 @@ impl SourceArg {
                 SourceKind::OpenCode,
                 SourceKind::Antigravity,
                 SourceKind::GrokBuild,
+                SourceKind::Cursor,
             ],
             Self::Opencode => vec![SourceKind::OpenCode],
             Self::Antigravity => vec![SourceKind::Antigravity],
             Self::GrokBuild => vec![SourceKind::GrokBuild],
+            Self::Cursor => vec![SourceKind::Cursor],
         }
     }
 }

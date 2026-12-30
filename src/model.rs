@@ -116,6 +116,7 @@ pub enum SourceKind {
     OpenCode,
     Antigravity,
     GrokBuild,
+    Cursor,
 }
 
 impl SourceKind {
@@ -126,6 +127,7 @@ impl SourceKind {
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
             Self::GrokBuild => "grok-build",
+            Self::Cursor => "cursor",
         }
     }
 
@@ -136,13 +138,19 @@ impl SourceKind {
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
             Self::GrokBuild => "grok",
+            Self::Cursor => "cursor",
         }
     }
 
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            Self::ClaudeCode | Self::Codex | Self::OpenCode | Self::Antigravity | Self::GrokBuild
+            Self::ClaudeCode
+                | Self::Codex
+                | Self::OpenCode
+                | Self::Antigravity
+                | Self::GrokBuild
+                | Self::Cursor
         )
     }
 }
