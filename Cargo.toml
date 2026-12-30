@@ -3,12 +3,12 @@ name = "t3-importer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Full-fidelity, idempotent CLI importer for Claude Code, Codex, OpenCode, Antigravity, and Grok Build sessions into T3 Code"
+description = "Full-fidelity, idempotent CLI importer for Claude Code, Codex, OpenCode, Antigravity, Grok Build, and Cursor sessions into T3 Code"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/mLupine/t3-importer"
 homepage = "https://github.com/mLupine/t3-importer"
-keywords = ["claude-code", "codex", "opencode", "antigravity", "grok-build"]
+keywords = ["claude-code", "codex", "opencode", "antigravity", "cursor"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [".github/", "scripts/"]
 

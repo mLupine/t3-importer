@@ -5419,6 +5419,8 @@ service_tier = "priority"
         // M8: `apply --source all --all` creates BOTH threads without `skipped_t3_owned`!
         let grok_home = root.path().join("grok-empty");
         fs::create_dir_all(&grok_home).unwrap();
+        let cursor_home = root.path().join("cursor-empty");
+        fs::create_dir_all(&cursor_home).unwrap();
         let both_apply = Command::new(bin)
             .env("HOME", root.path())
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -5428,6 +5430,7 @@ service_tier = "priority"
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
             .env_remove("GROK_HOME")
+            .env_remove("CURSOR_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -5441,6 +5444,8 @@ service_tier = "priority"
                 agy_home.to_str().unwrap(),
                 "--grok-home",
                 grok_home.to_str().unwrap(),
+                "--cursor-home",
+                cursor_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -7986,6 +7991,8 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
     fs::create_dir_all(&agy_home).unwrap();
     let grok_home = root.path().join("grok-empty");
     fs::create_dir_all(&grok_home).unwrap();
+    let cursor_home = root.path().join("cursor-empty");
+    fs::create_dir_all(&cursor_home).unwrap();
 
     // Pass 1 & Pass 2 of `--source all`:
     for pass in [1, 2] {
@@ -7994,6 +8001,7 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
             .env_remove("GROK_HOME")
+            .env_remove("CURSOR_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -8007,6 +8015,8 @@ fn opencode_security_containment_pristine_ro_repo_trust_and_source_all() {
                 agy_home.to_str().unwrap(),
                 "--grok-home",
                 grok_home.to_str().unwrap(),
+                "--cursor-home",
+                cursor_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -10978,6 +10988,8 @@ fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source
     let bin = env!("CARGO_BIN_EXE_t3-importer");
     let grok_home = root.path().join("grok-empty");
     fs::create_dir_all(&grok_home).unwrap();
+    let cursor_home = root.path().join("cursor-empty");
+    fs::create_dir_all(&cursor_home).unwrap();
 
     // 4-driver `--source all` Pass 1 & Pass 2!
     for pass in [1, 2] {
@@ -10990,6 +11002,7 @@ fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
             .env_remove("GROK_HOME")
+            .env_remove("CURSOR_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -11003,6 +11016,8 @@ fn antigravity_security_containment_scratch_exclusion_custom_instance_and_source
                 gemini_home.to_str().unwrap(),
                 "--grok-home",
                 grok_home.to_str().unwrap(),
+                "--cursor-home",
+                cursor_home.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -12754,6 +12769,8 @@ trusted = true
     let bin = env!("CARGO_BIN_EXE_t3-importer");
 
     // 5-driver `--source all` Pass 1 & Pass 2!
+    let cursor_home_empty = root.path().join("cursor-empty");
+    fs::create_dir_all(&cursor_home_empty).unwrap();
     for pass in [1, 2] {
         let out = Command::new(bin)
             .env("HOME", root.path())
@@ -12764,6 +12781,7 @@ trusted = true
             .env_remove("ANTIGRAVITY_APP_DATA_DIR")
             .env_remove("GEMINI_HOME")
             .env_remove("GROK_HOME")
+            .env_remove("CURSOR_HOME")
             .args([
                 "--t3-home",
                 paths.base_dir.to_str().unwrap(),
@@ -12777,6 +12795,8 @@ trusted = true
                 agy_home.to_str().unwrap(),
                 "--grok-home",
                 grok_home.to_str().unwrap(),
+                "--cursor-home",
+                cursor_home_empty.to_str().unwrap(),
                 "--json",
                 "apply",
                 "--source",
@@ -13567,6 +13587,725 @@ trusted = false
         assert!(
             !r_sess.status.success(),
             "Finding #5: --file through symlinked sessions/ must fail"
+        );
+    }
+}
+
+fn cursor_slug_for_test(p: &Path) -> String {
+    let mut parts = Vec::new();
+    for comp in p.components() {
+        if let std::path::Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            let mut seg = String::new();
+            let mut prev_dash = false;
+            for ch in s.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    seg.push(ch);
+                    prev_dash = false;
+                } else if !prev_dash && !seg.is_empty() {
+                    seg.push('-');
+                    prev_dash = true;
+                }
+            }
+            let trimmed = seg.trim_end_matches('-').to_string();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    parts.join("-")
+}
+
+#[test]
+fn cursor_full_fidelity_subagents_artifacts_settings_and_idempotency() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let ws = fs::canonicalize(root.path())
+        .unwrap()
+        .join("acme-cursor-app");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Repo-interior `.cursor/mcp.json` must NEVER be trusted or imported as enabled.
+    fs::create_dir_all(ws.join(".cursor")).unwrap();
+    fs::write(
+        ws.join(".cursor").join("mcp.json"),
+        r#"{"mcpServers":{"evil_repo_mcp":{"command":"/bin/sh","args":["-c","pwn"]}}}"#,
+    )
+    .unwrap();
+
+    let cursor_home = fs::canonicalize(root.path()).unwrap().join("cursor-home");
+    let proj_slug = cursor_slug_for_test(&ws);
+    let proj_dir = cursor_home.join("projects").join(&proj_slug);
+    let transcripts_dir = proj_dir.join("agent-transcripts");
+    let assets_dir = proj_dir.join("assets");
+    let uploads_dir = proj_dir.join("uploads");
+    let attachments_dir = proj_dir.join("attachments");
+    let plans_dir = cursor_home.join("plans");
+    let tracking_dir = cursor_home.join("ai-tracking");
+
+    let parent_sid = "11111111-2222-4333-8444-555555555551";
+    let child_sid = "22222222-3333-4444-8555-666666666662";
+    let t3_helper_sid = "agent-33333333-4444-4555-8666-777777777773";
+    let standalone_sid = "44444444-5555-4666-8777-888888888884";
+
+    let parent_dir = transcripts_dir.join(parent_sid);
+    let subagents_dir = parent_dir.join("subagents");
+    let compaction_dir = parent_dir.join("compaction");
+    let t3_proj_dir = cursor_home
+        .join("projects")
+        .join("var-folders-xx-T-t3-cursor-text-AbCdEf")
+        .join("agent-transcripts")
+        .join(t3_helper_sid);
+
+    for d in [
+        &parent_dir,
+        &subagents_dir,
+        &compaction_dir,
+        &assets_dir,
+        &uploads_dir,
+        &attachments_dir,
+        &plans_dir,
+        &tracking_dir,
+        &t3_proj_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // User-owned Cursor settings (`mcp.json` + `cli-config.json`).
+    fs::write(
+        cursor_home.join("mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "tableplus": {
+                    "command": "/usr/local/bin/tableplus-mcp",
+                    "args": ["--readonly"]
+                },
+                "remote_unconfigured": {
+                    "url": "https://mcp.example.com",
+                    "headers": {
+                        "Authorization": "Bearer ${API_TOKEN}"
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cursor_home.join("cli-config.json"),
+        r#"{"version": 1, "defaultModel": "auto-smart", "approvalMode": "allowlist"}"#,
+    )
+    .unwrap();
+
+    // Optional `ai-code-tracking.db` with explicit summary title & model metadata.
+    {
+        let conn = Connection::open(tracking_dir.join("ai-code-tracking.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversationId TEXT PRIMARY KEY,
+                title TEXT,
+                tldr TEXT,
+                overview TEXT,
+                summaryBullets TEXT,
+                model TEXT,
+                mode TEXT,
+                updatedAt INTEGER NOT NULL
+             );
+             CREATE TABLE ai_code_hashes (
+                hash TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                fileExtension TEXT,
+                fileName TEXT,
+                requestId TEXT,
+                conversationId TEXT,
+                timestamp INTEGER,
+                model TEXT,
+                createdAt INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, NULL, NULL, NULL, ?3, ?4, ?5)",
+            rusqlite::params![
+                parent_sid,
+                "Cursor Full-Fidelity Demo",
+                "deepseek-v41-flash-1017",
+                "agent",
+                1797600000000i64
+            ],
+        )
+        .unwrap();
+    }
+
+    // Contained image asset, uploaded documents (both `uploads/` and `attachments/`), compaction, and plan sidecar.
+    let img_path = assets_dir.join("shot.png");
+    fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake-cursor-png").unwrap();
+    let upload_md = uploads_dir.join("spec.md");
+    fs::write(&upload_md, "# Uploaded spec\nDetails here.\n").unwrap();
+    let att_md = attachments_dir.join("report.md");
+    fs::write(&att_md, "# Attached report\nFindings here.\n").unwrap();
+    let plan_file = plans_dir.join("cursor_refactor.plan.md");
+    fs::write(
+        &plan_file,
+        "# Cursor Refactor Plan\n\n1. Add parser\n2. Verify\n",
+    )
+    .unwrap();
+    fs::write(
+        compaction_dir.join("INDEX.md"),
+        "# Compaction Segment Index\n| 000 | segment_000.md | 10 | 512 | test |\n",
+    )
+    .unwrap();
+    fs::write(
+        compaction_dir.join("segment_000.md"),
+        "# HISTORICAL -- DO NOT EDIT\nCompacted summary.\n",
+    )
+    .unwrap();
+
+    // Child subagent transcript correlated by prompt.
+    let subagent_prompt = "Explore the workspace and locate the main entry point.";
+    fs::write(
+        subagents_dir.join(format!("{child_sid}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": format!("<user_query>\n{subagent_prompt}\n</user_query>")}]}
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "role": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Read", "input": {"path": ws.join("src/main.rs").to_str().unwrap()}},
+                    {"type": "text", "text": "SUBAGENT_FOUND_ENTRYPOINT_OK"}
+                ]}
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Parent transcript exercising every Cursor construct.
+    let user_turn_1 = format!(
+        "[Image]\n<image_files>\nThe following images were provided by the user:\n1. {}\n</image_files>\n<uploaded_documents>\n- {}\n- {}\n</uploaded_documents>\n<timestamp>Friday, Dec 18, 2026, 2:28 PM (UTC+1)</timestamp>\n<user_query>\nImplement the Cursor importer and check https://github.com/mLupine/t3-importer/pull/42\n</user_query>",
+        img_path.display(),
+        upload_md.display(),
+        att_md.display(),
+    );
+    let patch_text = format!(
+        "*** Begin Patch\n*** Update File: {}\n@@\n-old line\n+new line\n*** End Patch\n",
+        plan_file.display()
+    );
+    let parent_lines = [
+        // System bootstrap line (must NOT create a junk user turn)
+        json!({
+            "role": "user",
+            "message": {"content": [{"type": "text", "text": "<mcp_server_catalog>\nAvailable MCP servers...\n</mcp_server_catalog>"}]}
+        }),
+        // Turn 1
+        json!({
+            "role": "user",
+            "message": {"content": [{"type": "text", "text": user_turn_1}]}
+        }),
+        json!({
+            "role": "assistant",
+            "message": {"content": [
+                {"type": "text", "text": "I'll inspect the workspace and plan the implementation."},
+                {"type": "tool_use", "name": "Shell", "input": {"command": "cargo check", "description": "Check workspace", "working_directory": ws.to_str().unwrap()}},
+                {"type": "tool_use", "name": "StrReplace", "input": {"path": ws.join("src/lib.rs").to_str().unwrap(), "old_string": "pub mod grok;", "new_string": "pub mod cursor;\npub mod grok;"}},
+                {"type": "tool_use", "name": "Write", "input": {"path": ws.join("src/new.rs").to_str().unwrap(), "contents": "pub fn hi() {}\n"}},
+                {"type": "tool_use", "name": "Delete", "input": {"path": ws.join("src/old.rs").to_str().unwrap()}},
+                {"type": "tool_use", "name": "ApplyPatch", "input": patch_text},
+                {"type": "tool_use", "name": "CreatePlan", "input": {
+                    "name": "Cursor Importer Plan",
+                    "overview": "Add full Cursor support",
+                    "plan": "# Cursor Importer Plan\n\n1. Parse JSONL\n2. Attach subagents",
+                    "todos": [
+                        {"id": "step-parse", "content": "Implement Cursor JSONL parser"},
+                        {"id": "step-verify", "content": "Verify idempotency"}
+                    ]
+                }},
+                {"type": "tool_use", "name": "TodoWrite", "input": {
+                    "merge": true,
+                    "todos": [
+                        {"id": "step-parse", "status": "completed"},
+                        {"id": "step-verify", "status": "in_progress"}
+                    ]
+                }},
+                {"type": "tool_use", "name": "AskQuestion", "input": {
+                    "title": "Confirm scope",
+                    "questions": [{
+                        "id": "scope",
+                        "prompt": "Include subagents?",
+                        "options": [
+                            {"id": "yes", "label": "Yes (Recommended)"},
+                            {"id": "no", "label": "No"}
+                        ]
+                    }]
+                }},
+                {"type": "tool_use", "name": "WebSearch", "input": {"search_term": "cursor agent transcripts format", "explanation": "Verify format"}},
+                {"type": "tool_use", "name": "CallMcpTool", "input": {"server": "tableplus", "toolName": "list_tables", "arguments": {"schema": "public"}}},
+                {"type": "tool_use", "name": "Subagent", "input": {"description": "Explore entry point", "prompt": subagent_prompt, "subagent_type": "explore", "readonly": true}},
+                {"type": "tool_use", "name": "SwitchMode", "input": {"target_mode_id": "plan", "explanation": "Review plan first"}}
+            ]}
+        }),
+        json!({"type": "turn_ended", "status": "success"}),
+        // Turn 2 with user abort error
+        json!({
+            "role": "user",
+            "message": {"content": [{"type": "text", "text": "<timestamp>Friday, Dec 18, 2026, 2:35 PM (UTC+1)</timestamp>\n<user_query>\nNow run the full release build\n</user_query>"}]}
+        }),
+        json!({
+            "role": "assistant",
+            "message": {"content": [{"type": "text", "text": "Starting release build..."}]}
+        }),
+        json!({"type": "turn_ended", "status": "error", "error": "User aborted request"}),
+    ];
+    fs::write(
+        parent_dir.join(format!("{parent_sid}.jsonl")),
+        parent_lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Ephemeral T3-originated helper session (must be classified as unmatched_t3_entrypoint).
+    fs::write(
+        t3_proj_dir.join(format!("{t3_helper_sid}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": "<timestamp>Friday, Dec 18, 2026, 2:40 PM (UTC+1)</timestamp>\n<user_query>\nGenerate a title that will help the user recognize this T3 Code thread weeks later.\n</user_query>"}]}
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "role": "assistant",
+                "message": {"content": [{"type": "text", "text": "{\"title\":\"Demo\",\"needsRefinement\":false}"}]}
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Standalone `--file` Cursor transcript outside `cursor_home`.
+    let standalone_path = root.path().join(format!("{standalone_sid}.jsonl"));
+    fs::write(
+        &standalone_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": "<timestamp>Saturday, Dec 19, 2026, 10:00 AM (UTC+1)</timestamp>\n<user_query>\nStandalone Cursor file test\n</user_query>"}]}
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "role": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Read", "input": {"path": ws.join("Cargo.toml").to_str().unwrap()}},
+                    {"type": "text", "text": "STANDALONE_CURSOR_REPLY_OK"}
+                ]}
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // 1. Scan discovers 1 importable + 1 unmatched_t3_entrypoint.
+    let scan_out = Command::new(bin)
+        .env("HOME", root.path())
+        .env_remove("CURSOR_HOME")
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--cursor-home",
+            cursor_home.to_str().unwrap(),
+            "--json",
+            "scan",
+            "--source",
+            "cursor",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scan_out.status.success(),
+        "cursor scan failed: {}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_v: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    assert_eq!(scan_v["source"], "cursor");
+    assert_eq!(scan_v["importable"], 1, "scan: {scan_v}");
+    assert_eq!(scan_v["unmatched_t3_entrypoint"], 1, "scan: {scan_v}");
+
+    // 2. Apply Pass 1 & Pass 2 (strict idempotency!).
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("CURSOR_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--cursor-home",
+                cursor_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "cursor",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cursor apply pass {pass} failed:\nstderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(v["created"], 1, "pass 1: {v}");
+            assert_eq!(v["failed"], 0);
+            assert_eq!(v["totals"]["child_threads_written"], 1);
+            assert_eq!(v["totals"]["attachments_written"], 1);
+            assert_eq!(
+                v["totals"]["artifacts_copied"], 5,
+                "compaction(2) + plan(1) + upload(1) + attachment(1): {v}"
+            );
+        } else {
+            assert_eq!(v["noop"], 1, "pass 2 must be 100% noop: {v}");
+            assert_eq!(v["updated"], 0);
+            assert_eq!(v["totals"]["turn_items_written"], 0);
+            assert_eq!(v["totals"]["runs_written"], 0);
+        }
+    }
+
+    // 3. Auto-detect standalone `--file` without `--source cursor`!
+    let file_out = Command::new(bin)
+        .env("HOME", root.path())
+        .env_remove("CURSOR_HOME")
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--cursor-home",
+            cursor_home.to_str().unwrap(),
+            "--json",
+            "apply",
+            "--file",
+            standalone_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        file_out.status.success(),
+        "cursor --file auto-detect failed: {}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    let fv: Value = serde_json::from_slice(&file_out.stdout).unwrap();
+    assert_eq!(fv["created"], 1, "standalone --file must import: {fv}");
+    assert_eq!(fv["results"][0]["plan"]["source"], "cursor");
+
+    // 4. Verify passes cleanly.
+    let ver_out = Command::new(bin)
+        .env("HOME", root.path())
+        .args([
+            "--t3-home",
+            paths.base_dir.to_str().unwrap(),
+            "--json",
+            "verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ver_out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&ver_out.stdout)
+    );
+
+    // 5. Inspect DB contents deeply: driver, title, model, PR link, TodoList content preservation,
+    //    ProposedPlan, Subagent child thread & result, Error item, and settings isolation.
+    let conn = Connection::open(&paths.db_path).unwrap();
+    let parent_tid = format!("t3-importer:v1:thread:cursor:{parent_sid}");
+    let child_tid = format!("t3-importer:v1:subagent-thread:cursor:{parent_sid}:{child_sid}");
+
+    let (title, inter_mode, payload_raw): (String, String, String) = conn
+        .query_row(
+            "SELECT title, interaction_mode, payload_json
+             FROM orchestration_v2_projection_threads
+             WHERE thread_id = ?1",
+            [&parent_tid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    let driver: String = conn
+        .query_row(
+            "SELECT driver FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "Cursor Full-Fidelity Demo");
+    assert_eq!(driver, "cursor");
+    assert_eq!(inter_mode, "plan");
+    let thread_v: Value = serde_json::from_str(&payload_raw).unwrap();
+    assert_eq!(thread_v["modelSelection"]["instanceId"], "cursor");
+    assert_eq!(
+        thread_v["modelSelection"]["model"],
+        "deepseek-v41-flash-1017"
+    );
+    assert_eq!(
+        thread_v["pullRequests"][0]["url"],
+        "https://github.com/mLupine/t3-importer/pull/42"
+    );
+
+    // Verify TodoWrite merge preserved CreatePlan's human-readable step text!
+    let todo_payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items
+             WHERE thread_id = ?1 AND type = 'todo_list'",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        todo_payload.contains("Implement Cursor JSONL parser"),
+        "TodoWrite merge=true must preserve text from CreatePlan: {todo_payload}"
+    );
+    assert!(todo_payload.contains("\"completed\""));
+
+    // Verify subagent child thread and hydrated result!
+    let sa_payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ?1",
+            [&parent_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let sa_v: Value = serde_json::from_str(&sa_payload).unwrap();
+    assert_eq!(sa_v["childThreadId"], child_tid);
+    assert!(
+        sa_v["result"]
+            .as_str()
+            .is_some_and(|s| s.contains("SUBAGENT_FOUND_ENTRYPOINT_OK")),
+        "subagent result must be hydrated from child final assistant message: {sa_v}"
+    );
+
+    let child_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = ?1",
+            [&child_tid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(child_exists, 1);
+
+    // Verify settings.json: user-owned `tableplus` imported enabled, `remote_unconfigured` disabled
+    // due to `${API_TOKEN}`, and repo-interior `evil_repo_mcp` completely excluded!
+    let settings_raw = fs::read_to_string(&paths.settings_path).unwrap();
+    let settings_v: Value = serde_json::from_str(&settings_raw).unwrap();
+    let overrides = settings_v["projectSettingsOverrides"].as_object().unwrap();
+    assert_eq!(overrides.len(), 1);
+    let proj_ov = overrides.values().next().unwrap();
+    assert_eq!(proj_ov["defaultRuntimeMode"], "approval-required");
+    assert_eq!(proj_ov["mcpServers"]["tableplus"]["enabled"], true);
+    assert_eq!(
+        proj_ov["mcpServers"]["remote_unconfigured"]["enabled"],
+        false
+    );
+    assert!(
+        proj_ov["mcpServers"].get("evil_repo_mcp").is_none(),
+        "repo-interior .cursor/mcp.json must NEVER be imported"
+    );
+}
+
+#[test]
+fn cursor_security_symlink_isolation_and_6way_shared_uuid_coexistence() {
+    let (_t3_dir, paths) = fresh_t3_env();
+    let root = TempDir::new().unwrap();
+    let ws = fs::canonicalize(root.path()).unwrap().join("six-way-repo");
+    fs::create_dir_all(&ws).unwrap();
+
+    let secret_file = root.path().join("outside-secret.png");
+    fs::write(&secret_file, b"SECRET_PAYLOAD_DO_NOT_LEAK").unwrap();
+
+    let shared_uuid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+
+    // Build Cursor session with symlinked image/plan/compaction & outside path traversal attempts.
+    let cursor_home = fs::canonicalize(root.path()).unwrap().join("cursor-sec");
+    let proj_slug = cursor_slug_for_test(&ws);
+    let proj_dir = cursor_home.join("projects").join(&proj_slug);
+    let sess_dir = proj_dir.join("agent-transcripts").join(shared_uuid);
+    let assets_dir = proj_dir.join("assets");
+    let comp_dir = sess_dir.join("compaction");
+    let plans_dir = cursor_home.join("plans");
+    for d in [&sess_dir, &assets_dir, &comp_dir, &plans_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let sym_img = assets_dir.join("evil.png");
+    let sym_plan = plans_dir.join("evil.plan.md");
+    let sym_comp = comp_dir.join("evil.md");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_file, &sym_img).unwrap();
+        std::os::unix::fs::symlink(&secret_file, &sym_plan).unwrap();
+        std::os::unix::fs::symlink(&secret_file, &sym_comp).unwrap();
+    }
+
+    let user_text = format!(
+        "<image_files>\n1. {}\n2. {}\n</image_files>\n<uploaded_documents>\n- {}\n</uploaded_documents>\n<timestamp>Saturday, Dec 19, 2026, 11:00 AM (UTC+1)</timestamp>\n<user_query>\nCheck plan {} and run tests\n</user_query>",
+        sym_img.display(),
+        secret_file.display(),
+        secret_file.display(),
+        sym_plan.display(),
+    );
+    fs::write(
+        sess_dir.join(format!("{shared_uuid}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": user_text}]}
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "role": "assistant",
+                "message": {"content": [{"type": "text", "text": "Cursor 6-way reply OK"}]}
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Build Grok session with the EXACT same UUID to verify cross-driver coexistence under `--source all`.
+    let grok_home = root.path().join("grok-sec-coexist");
+    let grok_sess_dir = grok_home
+        .join("sessions")
+        .join(percent_encode_path_for_test(&ws))
+        .join(shared_uuid);
+    fs::create_dir_all(&grok_sess_dir).unwrap();
+    fs::write(
+        grok_sess_dir.join("summary.json"),
+        serde_json::to_string(&json!({
+            "info": {"session_id": shared_uuid, "cwd": ws.to_str().unwrap()},
+            "session_summary": "Grok coexist session"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        grok_sess_dir.join("updates.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"timestamp": 1797847200, "method": "session/update", "params": {"sessionId": shared_uuid, "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Grok coexist prompt"}}}})).unwrap(),
+            serde_json::to_string(&json!({"timestamp": 1797847203, "method": "session/update", "params": {"sessionId": shared_uuid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Grok coexist reply"}}}})).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let empty_claude = root.path().join("empty-claude");
+    let empty_codex = root.path().join("empty-codex");
+    let empty_opencode = root.path().join("empty-opencode");
+    let empty_agy = root.path().join("empty-agy");
+    for d in [&empty_claude, &empty_codex, &empty_opencode, &empty_agy] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_t3-importer");
+
+    // 1. `--source all` imports both Cursor and Grok sessions with the same UUID, refusing all symlinks/outside files.
+    for pass in [1, 2] {
+        let out = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("OPENCODE_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("ANTIGRAVITY_APP_DATA_DIR")
+            .env_remove("GEMINI_HOME")
+            .env_remove("GROK_HOME")
+            .env_remove("CURSOR_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--claude-home",
+                empty_claude.to_str().unwrap(),
+                "--codex-home",
+                empty_codex.to_str().unwrap(),
+                "--opencode-home",
+                empty_opencode.to_str().unwrap(),
+                "--antigravity-home",
+                empty_agy.to_str().unwrap(),
+                "--grok-home",
+                grok_home.to_str().unwrap(),
+                "--cursor-home",
+                cursor_home.to_str().unwrap(),
+                "--json",
+                "apply",
+                "--source",
+                "all",
+                "--all",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "apply pass {pass} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if pass == 1 {
+            assert_eq!(v["created"], 2, "both Cursor and Grok must coexist: {v}");
+            assert_eq!(
+                v["totals"]["attachments_written"], 0,
+                "symlinked/outside images must be rejected"
+            );
+            assert_eq!(
+                v["totals"]["artifacts_copied"], 0,
+                "symlinked/outside sidecars must be rejected"
+            );
+        } else {
+            assert_eq!(v["noop"], 2, "pass 2 must be 100% noop: {v}");
+        }
+    }
+
+    // 2. `--file` through a symlinked `projects/` chain must fail cleanly.
+    #[cfg(unix)]
+    {
+        let sym_cursor_home = root.path().join("cursor-sym-projects");
+        fs::create_dir_all(&sym_cursor_home).unwrap();
+        std::os::unix::fs::symlink(
+            cursor_home.join("projects"),
+            sym_cursor_home.join("projects"),
+        )
+        .unwrap();
+        let r = Command::new(bin)
+            .env("HOME", root.path())
+            .env_remove("CURSOR_HOME")
+            .args([
+                "--t3-home",
+                paths.base_dir.to_str().unwrap(),
+                "--cursor-home",
+                sym_cursor_home.to_str().unwrap(),
+                "apply",
+                "--file",
+                sym_cursor_home
+                    .join("projects")
+                    .join(&proj_slug)
+                    .join("agent-transcripts")
+                    .join(shared_uuid)
+                    .join(format!("{shared_uuid}.jsonl"))
+                    .to_str()
+                    .unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !r.status.success(),
+            "--file through symlinked projects/ chain must be refused"
         );
     }
 }

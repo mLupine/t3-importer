@@ -30,6 +30,7 @@ pub fn importer_thread_driver(id: &str) -> Option<&'static str> {
         "opencode" => Some(SourceKind::OpenCode.t3_driver()),
         "antigravity" => Some(SourceKind::Antigravity.t3_driver()),
         "grok-build" => Some(SourceKind::GrokBuild.t3_driver()),
+        "cursor" => Some(SourceKind::Cursor.t3_driver()),
         _ => None,
     }
 }
